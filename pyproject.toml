@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bernese-mcp"
+version = "0.1.0"
+description = "MCP server for the Bernese GNSS Software 5.4: campaigns, panels, help, BPE status; optional BPE runs"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = ["mcp>=1.10"]
+keywords = ["mcp", "bernese", "gnss", "geodesy"]
+
+[project.scripts]
+bernese-mcp = "bernese_mcp:main"
+
+[tool.setuptools]
+py-modules = ["bernese_mcp"]
