@@ -9,7 +9,7 @@ description = "MCP server for the Bernese GNSS Software 5.4: campaigns, panels, 
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.10"]
+dependencies = ["mcp>=1.10,<3"]
 keywords = ["mcp", "bernese", "gnss", "geodesy"]
 
 [project.scripts]

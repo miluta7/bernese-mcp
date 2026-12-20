@@ -12,7 +12,7 @@ Environment:
 
 Not affiliated with AIUB; contains no Bernese code. Needs a licensed Bernese installation.
 """
-import fnmatch, glob, gzip, html, os, re, shutil, subprocess
+import fnmatch, functools, glob, gzip, html, os, re, shutil, subprocess
 
 __version__ = "0.1.0"
 CAP = 50_000  # max characters one tool call returns
@@ -278,13 +278,29 @@ def run_bpe(pcf: str, campaign: str, year: int, session: str, cpu: str = "USER",
 READ_TOOLS = (environment, list_files, read_file, read_panel, program_help, bpe_status)
 
 
+def _with_messages(fn, tool_error):
+    """Show the model why a call failed (mcp 2.x hides the text of other exceptions)."""
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (ValueError, RuntimeError, OSError) as x:
+            raise tool_error(str(x)) from x
+    return call
+
+
 def main():
-    from mcp.server.fastmcp import FastMCP
+    try:  # mcp 2.x renamed FastMCP to MCPServer
+        from mcp.server.mcpserver import MCPServer as Server
+        from mcp.server.mcpserver.exceptions import ToolError
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as Server
+        from mcp.server.fastmcp.exceptions import ToolError
     from mcp.types import ToolAnnotations
-    mcp = FastMCP("bernese")
+    mcp = Server("bernese")
     for fn in READ_TOOLS:
-        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(fn)
-    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))(run_bpe)
+        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(_with_messages(fn, ToolError))
+    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))(_with_messages(run_bpe, ToolError))
     mcp.run()  # stdio: stdout belongs to the protocol, so nothing else may print
 
 

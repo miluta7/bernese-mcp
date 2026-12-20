@@ -104,6 +104,7 @@ Mount them read-only unless you enable `run_bpe`.
 - Bernese 5.4 on Linux (Rocky 8 container), Python 3.10 and 3.13: all read tools on a production
   network, and `run_bpe` with PPP.PCF on the EXAMPLE campaign, session 2019 0440. The run finished with
   174 scripts OK in about 4 minutes, and a second start during the run was refused.
+- The MCP protocol layer with the `mcp` library 1.28 and 2.3.
 - The checks in `test_bernese_mcp.py` use a small made-up Bernese tree and need no installation. Run
   `python test_bernese_mcp.py` or `pytest`.
 - Windows: the read tools should work. The busy check does not see running processes there, and
