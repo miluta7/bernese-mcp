@@ -36,11 +36,11 @@ Things to ask:
 Python 3.10 or later, on the machine where Bernese is installed:
 
 ```sh
-pip install git+https://github.com/OWNER/bernese-mcp
+pip install git+https://github.com/miluta7/bernese-mcp
 ```
 
 or, without installing anything permanently, run it with [uv](https://docs.astral.sh/uv/):
-`uvx --from git+https://github.com/OWNER/bernese-mcp bernese-mcp`.
+`uvx --from git+https://github.com/miluta7/bernese-mcp bernese-mcp`.
 
 The server learns the Bernese directories from `LOADGPS.setvar`. Point `BERNESE_LOADGPS` at yours, or
 start the server from a shell that has sourced it.
