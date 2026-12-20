@@ -162,7 +162,7 @@ server.
 
 ## Credits
 
-- **Idea and direction:** Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)).
+- **Concept:** Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)).
 - **Code:** written with Claude (Anthropic).
 - **Time-series models:** [pytrf](https://github.com/IGNF/pytrf) by IGN France (MIT), used when installed.
 
