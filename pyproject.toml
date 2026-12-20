@@ -4,13 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bernese-mcp"
-version = "0.1.0"
-description = "MCP server for the Bernese GNSS Software 5.4: campaigns, panels, help, BPE status; optional BPE runs"
+version = "0.2.0"
+description = "MCP server for the Bernese GNSS Software 5.4: campaigns, panels, help, BPE status, station time series; optional BPE runs"
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "Miluță Dulea-Flueraș" }]
 requires-python = ">=3.10"
 dependencies = ["mcp>=1.10,<3"]
-keywords = ["mcp", "bernese", "gnss", "geodesy"]
+keywords = ["mcp", "bernese", "gnss", "geodesy", "time-series", "pytrf"]
+
+[project.optional-dependencies]
+trf = ["pytrf @ git+https://github.com/IGNF/pytrf"]
+
+[project.urls]
+Homepage = "https://github.com/miluta7/bernese-mcp"
 
 [project.scripts]
 bernese-mcp = "bernese_mcp:main"
