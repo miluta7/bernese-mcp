@@ -160,11 +160,22 @@ server.
 - Windows: the read tools should work. The busy check does not see running processes there, and
   `run_bpe` is untested.
 
-## Credits
+## Citation
 
-- **Concept:** Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)).
-- **Code:** written with Claude (Anthropic).
-- **Time-series models:** [pytrf](https://github.com/IGNF/pytrf) by IGN France (MIT), used when installed.
+bernese-mcp is by Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)). The code was written with
+Claude (Anthropic) in Claude Code.
+
+If you use bernese-mcp, please cite it:
+
+```bibtex
+@software{bernese_mcp_2026,
+  title   = {bernese-mcp: A Model Context Protocol server for the Bernese GNSS Software 5.4},
+  author  = {Dulea-Flueras, Miluta},
+  year    = {2026},
+  version = {0.2.0},
+  url     = {https://github.com/miluta7/bernese-mcp},
+}
+```
 
 ## License
 
