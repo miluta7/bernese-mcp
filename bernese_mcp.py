@@ -3,20 +3,22 @@
 
 An MCP client (Claude Code, Claude Desktop, any other) can look into a Bernese installation the way a
 user does in the menu: campaigns, option panels (INP), program help, process control files (PCF), BPE
-run status, output files and station coordinate time series. Starting a BPE is off unless the operator
-sets BERNESE_MCP_ALLOW_RUN=1. With IGN's pytrf installed, it also fits trajectory and noise models.
+run status, output files and station coordinate time series, and search the documentation: program help
+per option, PCF READMEs and the operator's own documents. Starting a BPE is off unless the operator sets
+BERNESE_MCP_ALLOW_RUN=1. With IGN's pytrf installed, it also fits trajectory and noise models.
 
 Environment:
   BERNESE_LOADGPS        path to LOADGPS.setvar (or start the server from a shell that sourced it)
   BERNESE_MCP_ROOTS      extra readable directories, separated by os.pathsep
+  BERNESE_MCP_DOCS       document folders for search_docs (manual, mail archives, notes), also readable
   BERNESE_MCP_ALLOW_RUN  "1" enables run_bpe
 
 Not affiliated with AIUB; contains no Bernese code. Needs a licensed Bernese installation.
 """
-import contextlib, datetime, fnmatch, functools, glob, gzip, html, importlib.util, itertools, math, os, re
-import shutil, statistics, subprocess, sys, tempfile, threading, zlib
+import contextlib, datetime, email, email.policy, fnmatch, functools, glob, gzip, html, importlib.util, itertools, math, os, re
+import collections, shutil, stat, statistics, subprocess, sys, tempfile, threading, zlib
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 CAP = 50_000                  # max characters one tool call returns
 MAX_LINE = 10_000             # longer lines are cut: a file without newlines must not fill the memory
 SCAN_BYTES = 500_000_000      # max characters one call reads (decompressed), e.g. against gzip bombs
@@ -24,7 +26,10 @@ SMALL_BYTES = 5_000_000       # the same for panels and help files, which are re
 SERIES_BYTES = 5_000_000_000  # the same for a station series, which reads one file per day...
 FILE_BYTES = 100_000_000      # ...but at most this much of each
 MAX_FILES = 50_000            # max files or directories one call visits
-SECRET = re.compile(r"(?i)netrc|cookie|secret|passw|token|credential|\.pem$|\.key$|id_rsa|id_ed25519")
+DOC_BYTES = 50_000_000        # max characters the document index reads (about 600 MB of memory at the limit)
+DOC_TYPES = (".txt", ".text", ".md", ".rst", ".eml", ".html", ".htm", ".pdf")
+SECRET = re.compile(r"(?i)netrc|cookie|secret|passw|token|credential|api.?key|\.(pem|key|ppk|kdbx|p12|pfx)$|"
+                    r"id_rsa|id_ecdsa|id_ed25519")
 # Only these variables are expanded in tool arguments: expanding any other would echo its value (an API
 # key, say) back to the model in a "not found" message.
 BSW_VARS = {"C", "U", "P", "D", "S", "T", "X", "HLP", "PAN", "DOC", "GLOBAL", "MODEL", "CONFIG", "USR", "OPT",
@@ -54,9 +59,13 @@ def _bsw():
     return env
 
 
+def _dirs(env, var):
+    return [d for d in env.get(var, "").split(os.pathsep) if d]
+
+
 def _roots(env):
-    extra = [r for r in env.get("BERNESE_MCP_ROOTS", "").split(os.pathsep) if r]
-    return [env[k] for k in ("C", "U", "P", "D", "S", "T") if env.get(k)] + extra
+    return [env[k] for k in ("C", "U", "P", "D", "S", "T") if env.get(k)] + _dirs(env, "BERNESE_MCP_ROOTS") + \
+        _dirs(env, "BERNESE_MCP_DOCS")
 
 
 def _inside(p, root):
@@ -107,11 +116,11 @@ def _rel(f, root):
 # ---------------------------------------------------------------- reading files
 
 def _open(p):
-    return gzip.open(p, "rt", errors="replace") if p.endswith(".gz") else open(p, errors="replace")
+    return gzip.open(p, "rt", errors="replace") if p.lower().endswith(".gz") else open(p, errors="replace")
 
 
 def _is_text(p):
-    if p.endswith(".gz"):
+    if p.lower().endswith(".gz"):
         return True
     with open(p, "rb") as f:
         return b"\0" not in f.read(4096)
@@ -172,6 +181,9 @@ def environment() -> str:
     out.append("PCFs in ${U}/PCF: " + (" ".join(pcfs) or "none"))
     out.append("option dirs in ${U}/OPT: " + (" ".join(sorted(os.listdir(f"{U}/OPT"))) if os.path.isdir(f"{U}/OPT") else "none"))
     out.append("trajectory model fits (fit_series): " + ("available, pytrf installed" if _have_pytrf() else "need pytrf"))
+    out.append("document search (search_docs): program help, PCF READMEs, documents in " +
+               (" ".join(_doc_dirs(env)) or "no folder (set BERNESE_MCP_DOCS)") +
+               ("; PDF via pypdf" if _have_pypdf() else "; PDF needs pypdf"))
     procs = _bpe_procs(env)
     out.append("running BPE/Bernese processes:" + ("\n  " + "\n  ".join(procs) if procs else " none"))
     return "\n".join(out)
@@ -273,9 +285,10 @@ def read_panel(path: str, grep: str = "") -> str:
 
 
 def program_help(name: str, grep: str = "") -> str:
-    """Help text of a Bernese program (e.g. GPSEST, ADDNEQ2, CODSPP) from the installation's help files,
-    or the README of a standard PCF (e.g. PPP, RNX2SNX). grep (a regex, case-insensitive) keeps only the
-    paragraphs that match."""
+    """Help text of a Bernese program (e.g. GPSEST, ADDNEQ2, CODSPP) from the installation's help files, one
+    section per option with its keyword and default, or the README of a standard PCF (e.g. PPP, RNX2SNX).
+    grep (a regex, case-insensitive) keeps only the option sections, or README paragraphs, that match:
+    grep='\\bMINEL\\b' gives the help of option MINEL."""
     if not re.fullmatch(r"\w+", name, re.A):
         raise ValueError(f"invalid program or PCF name: {name!r}")
     env = _bsw()
@@ -285,17 +298,265 @@ def program_help(name: str, grep: str = "") -> str:
             break
     else:
         raise ValueError(f"no help or README found for {name}")
-    s = "".join(_lines(_checked_file(f, env), [SMALL_BYTES]))
-    if f.endswith(".HLP"):
-        s = re.sub(r"(?s)<!--.*?-->", "", s)
-        s = re.sub(r'(?i)<a name="(\w+)"\s+default="([^"]*)"\s*>', r'\n\1 (default "\2")', s)
-        s = re.sub(r"(?i)<(br|p|hr|tr|li)\b[^>]*>", "\n", s)
-        s = html.unescape(re.sub(r"<[^>]+>", "", s))
-    s = re.sub(r"\n\s*\n\s*\n+", "\n\n", s).strip()
+    f = _checked_file(f, env)
+    if f.upper().endswith(".HLP"):
+        parts = [f"{title}\n{_squeeze(text)}" for _, title, text in _doc_chunks("help", f, [SMALL_BYTES])]
+    else:
+        parts = _squeeze("".join(_lines(f, [SMALL_BYTES]))).split("\n\n")
     if grep:
         rx = re.compile(grep, re.I)
-        s = "\n\n".join(p for p in s.split("\n\n") if rx.search(p)) or "(no paragraph matched)"
-    return _cap(s)
+        heads = [p for p in parts if rx.search(p.split("\n", 1)[0])]  # the option itself first, then mentions
+        parts = heads + [p for p in parts if p not in heads and rx.search(p)] or ["(nothing matched)"]
+    return _cap("\n\n".join(parts))
+
+
+def _squeeze(s):
+    return re.sub(r"\n\s*\n\s*\n+", "\n\n", s).strip()
+
+
+def _html_text(s):
+    s = re.sub(r"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>", "", s)
+    s = re.sub(r"(?i)<(br|p|hr|tr|li|h\d|div)\b[^>]*>", "\n", s)
+    return html.unescape(re.sub(r"<[^>]+>", "", s))
+
+
+# ---------------------------------------------------------------- tools: document search
+
+_DOC_CACHE, _DOC_INDEX, _DOC_LOCK = {}, {}, threading.Lock()
+
+
+def _have_pypdf():
+    return importlib.util.find_spec("pypdf") is not None
+
+
+def _doc_dirs(env):
+    """The operator's document folders, and ${DOC} where an installation has one."""
+    doc = env.get("DOC") or f"{env['C']}/DOC"
+    return _dirs(env, "BERNESE_MCP_DOCS") + ([doc] if os.path.isdir(doc) else [])
+
+
+def _doc_type(name):
+    """The searchable type of a file name ('.md', '.pdf', ...; text types also gzipped), or ''."""
+    n = name.lower()
+    base = n[:-3] if n.endswith(".gz") else n
+    ext = os.path.splitext(base)[1]
+    return ext if ext in DOC_TYPES and not (ext == ".pdf" and base != n) else ""
+
+
+def _doc_files(env):
+    """(source, path, mtime, size) of every searchable file: program help, PCF READMEs (the user's copy first),
+    documents; and notes on what was left out. Each folder is checked once, and each directory walked must
+    really lie inside it, so only a file that is itself a link needs the full path check."""
+    hlp = env.get("HLP") or f"{env['C']}/SUPGUI/HLP"
+    found, notes, visited = [], [], 0
+    readmes = {}
+    for d, pattern in ((hlp, "*.HLP"), (f"{env['C']}/USER/PCF", "*_README.md"), (f"{env.get('U')}/PCF", "*_README.md")):
+        if os.path.isdir(d) and _is_inside_roots(d, env):
+            for f in sorted(glob.glob(os.path.join(glob.escape(d), pattern))):
+                if pattern == "*.HLP":
+                    found.append(("help", f))
+                else:
+                    readmes[os.path.basename(f)] = f
+    found += [("pcf", readmes[n]) for n in sorted(readmes)]
+    for d in _doc_dirs(env):
+        if not _is_inside_roots(d, env):
+            notes.append(f"{d} is outside the readable folders")
+            continue
+        real = os.path.realpath(d)
+        for root, dirs, names in os.walk(d):
+            visited += 1 + len(names)
+            if visited > MAX_FILES:
+                notes.append(f"document folders cut at {MAX_FILES} files and folders")
+                break
+            if not _inside(os.path.realpath(root), real):  # a link or junction to elsewhere
+                dirs[:] = []
+                continue
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".") and not SECRET.search(x))
+            found += [("docs", os.path.join(root, n)) for n in sorted(names)
+                      if _doc_type(n) and not n.startswith(".") and not SECRET.search(n)]
+        if visited > MAX_FILES:
+            break
+    out = []
+    for s, f in found:
+        if os.path.islink(f) and not _is_readable_file(f, env):
+            continue
+        with contextlib.suppress(OSError):
+            st = os.stat(f)
+            if stat.S_ISREG(st.st_mode):
+                out.append((s, f, st.st_mtime, st.st_size))
+    return out, notes
+
+
+def _is_inside_roots(d, env):
+    try:
+        _checked_path(d, env)
+        return True
+    except ValueError:
+        return False
+
+
+def _doc_chunks(source, p, budget):
+    """(locator, title, text) passages of one file: help per option (anchors with no text between them share the
+    text that follows), a PDF per page, a mail's decoded body, other text cut at headings and every ~1500
+    characters. A text passage's locator is file:line of its first line, the numbering read_file uses."""
+    name, kind = os.path.basename(p), _doc_type(p)
+    if kind == ".pdf":
+        from pypdf import PdfReader
+        for i, page in enumerate(PdfReader(p).pages, 1):
+            text = page.extract_text() or ""
+            budget[0] -= max(len(text), 1000)  # ponytail: a page costs at least 1000, so a scan of blank pages ends
+            if budget[0] < 0:
+                return
+            if text.strip():
+                yield f"{p} page {i}", name, text
+        return
+    if source == "help":
+        parts, keys = re.split(r'(?i)<a\s+name="(\w+)"([^>]*)>', "".join(_lines(p, budget))), []
+        if _html_text(parts[0]).strip():
+            yield name, name[:-4], _html_text(parts[0])
+        for i in range(1, len(parts) - 2, 3):
+            default = re.search(r'(?i)default="([^"]*)"', parts[i + 1])
+            keys.append(parts[i] + (f" (default {default[1].strip()!r})" if default and default[1].strip() else ""))
+            text = _html_text(parts[i + 2])
+            if text.strip():
+                yield f"{name}#{keys[0].split()[0]}", f"{name[:-4]} " + ", ".join(keys), text
+                keys = []
+        return
+    numbered = kind not in (".html", ".htm", ".eml")
+    if kind == ".eml":
+        msg = email.message_from_string("".join(_lines(p, budget)), policy=email.policy.default)
+        body = msg.get_body(("plain", "html"))
+        text = body.get_content() if body else ""
+        text = _html_text(text) if body and body.get_content_type() == "text/html" else text
+        lines = [f"Subject: {msg['subject'] or ''}", ""] + text.split("\n")
+    elif not numbered:
+        lines = _html_text("".join(_lines(p, budget))).split("\n")
+    else:
+        lines = (line.rstrip("\r\n") for line in _lines(p, budget))
+    title, start, piece, size, part = name, 1, [], 0, 0
+    for n, line in enumerate(itertools.chain(lines, [None]), 1):
+        heading = line is not None and re.match(r"#{1,4} |Subject: ", line)  # a heading or a mail starts a passage
+        if piece and (line is None or heading or size > 4000 or (not line.strip() and size > 1500)):
+            part += 1
+            yield (f"{p}:{start}" if numbered else f"{p} (part {part})"), title, "\n".join(piece)
+            piece, size = [], 0
+        if line is None:
+            return
+        if heading:
+            title = line.lstrip("# ").strip()[:120]
+        if line.strip() or piece:
+            size += len(line)
+            if not piece:
+                start = n
+            piece.append(line)
+
+
+def _tokens(s):
+    """Lower-case words (any script) with English plural endings folded: ambiguities -> ambiguity, biases -> bias."""
+    # ponytail: plural folding only; a real stemmer if recall on other inflections falls short
+    out = []
+    for w in re.findall(r"[^\W_]{2,}", s.lower()):
+        if len(w) > 4 and w.endswith("ies"):
+            w = w[:-3] + "y"
+        elif len(w) > 4 and w.endswith("es") and w[:-2].endswith(("s", "x", "z", "ch", "sh")):
+            w = w[:-2]
+        elif len(w) > 4 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+            w = w[:-1]
+        out.append(w)
+    return out
+
+
+def _doc_index(env):
+    """BM25 index over all passages, rebuilt when a file is added, changed or removed; the passages of unchanged
+    files are reused (PDF pages are slow to extract). A rebuild makes a new index and swaps it in, so a search
+    running meanwhile keeps the one it started with."""
+    global _DOC_CACHE, _DOC_INDEX
+    files, notes = _doc_files(env)
+    key = tuple(files)
+    with _DOC_LOCK:
+        if _DOC_INDEX.get("key") == key:
+            return _DOC_INDEX
+        # ponytail: any change re-tokenizes everything (seconds per 10 M characters); per-file postings if that hurts
+        cache, chunks, skipped, held = {}, [], collections.defaultdict(list), 0
+        for s, f, mtime, size in files:
+            name, room = os.path.basename(f), min(DOC_BYTES - held, FILE_BYTES)
+            if _doc_type(f) == ".pdf" and not _have_pypdf():
+                skipped["PDF, needs pypdf"].append(name)
+                continue
+            if _doc_type(f) == ".pdf" and size > FILE_BYTES:
+                skipped[f"PDF over {FILE_BYTES // 1_000_000} MB"].append(name)
+                continue
+            if room <= 0:
+                skipped["index full"].append(name)
+                continue
+            entry = _DOC_CACHE.get((f, mtime, size))
+            if entry is None or entry[0] > room:
+                budget = [room]
+                try:
+                    passages = list(_doc_chunks(s, f, budget))
+                    entry = (room - budget[0], passages, "")
+                except Exception as x:  # ponytail: a broken document (bad PDF, odd mail) is skipped, not fatal
+                    entry = (0, [], type(x).__name__)  # and not parsed again until it changes
+            cache[f, mtime, size] = entry
+            if entry[2]:
+                skipped[entry[2]].append(name)
+            held += entry[0]
+            chunks += [(s, *c) for c in entry[1]]
+        postings, lengths = collections.defaultdict(list), []
+        for i, (_, _, title, text) in enumerate(chunks):
+            tf = collections.Counter(_tokens(title) * 2 + _tokens(text))  # a title word counts double
+            lengths.append(sum(tf.values()))
+            for t, n in tf.items():
+                postings[t].append((i, n))
+        notes += [f"{len(v)} {k} ({', '.join(v[:5])}{', ...' if len(v) > 5 else ''})" for k, v in skipped.items()]
+        _DOC_CACHE = cache
+        _DOC_INDEX = dict(key=key, chunks=chunks, postings=postings, lengths=lengths, files=len(files), notes=notes,
+                          avg=statistics.fmean(lengths) if lengths else 1.0, read=held)
+        return _DOC_INDEX
+
+
+def search_docs(query: str, source: str = "", limit: int = 8, chars: int = 500) -> str:
+    """Search the Bernese documentation with keywords; returns the best-matching passages. Sources: the help of
+    every program, split per option (what the option does, its default), the READMEs of the PCFs, and the
+    documents the operator added with BERNESE_MCP_DOCS (user manual, BSWmail or IGS mail archives, notes; .txt
+    .md .html .eml, .pdf with pypdf). source: '' for all, 'help', 'pcf' or 'docs'. Use it to find which program
+    and option control something ('elevation cutoff', 'troposphere gradients', 'ambiguity resolution QIF'); then
+    read_panel shows its value in a panel, list_files with grep finds the panels that set it, and program_help
+    (the call shown) or read_file (at the line shown) give the whole text. chars: length of each passage shown
+    (up to 4000; a PDF page is readable only here)."""
+    if source not in ("", "help", "pcf", "docs"):
+        raise ValueError(f"source must be '', 'help', 'pcf' or 'docs', not {source!r}")
+    terms = list(dict.fromkeys(_tokens(query)))
+    if not terms:
+        raise ValueError("the query has no words to search for")
+    idx = _doc_index(_bsw())
+    chunks, n, scores = idx["chunks"], len(idx["chunks"]), collections.defaultdict(float)
+    for t in terms:
+        posting = idx["postings"].get(t, ())
+        idf = math.log(1 + (n - len(posting) + 0.5) / (len(posting) + 0.5))
+        for i, f in posting:
+            if not source or chunks[i][0] == source:
+                scores[i] += idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * idx["lengths"][i] / idx["avg"]))
+    best = sorted(scores, key=scores.get, reverse=True)[:max(1, min(int(limit), 30))]
+    chars = max(100, min(int(chars), 4000))
+    out = [f"{n} passages from {idx['files']} files" + ("; " + "; ".join(idx["notes"]) if idx["notes"] else "")]
+    rx = re.compile(r"(?i)\b(" + "|".join(map(re.escape, terms)) + ")")
+    plain = functools.partial(re.sub, r"\||->|[\x00-\x1f]", " ")  # a title must not fake a field or a hint
+    for i in best:
+        s, where, title, text = chunks[i]
+        text = " ".join(text.split())
+        m = rx.search(text)
+        start = max(0, m.start() - chars // 5) if m else 0
+        hint = ""
+        if s == "help":
+            grep = f", grep=r'\\b{where.split('#')[1]}\\b'" if "#" in where else ""
+            hint = f"  -> program_help('{title.split()[0]}'{grep})"
+        out.append(f"\n[{s}] {plain(where)} | {plain(title)} | score {scores[i]:.1f}{hint}\n  " +
+                   ("..." if start else "") + text[start:start + chars] + ("..." if start + chars < len(text) else ""))
+    return _cap("\n".join(out) if best else out[0] + "\n(no match)")
+
+
+search_docs.__doc__ += DATA_NOTE
 
 
 # ---------------------------------------------------------------- tools: BPE
@@ -592,7 +853,7 @@ def fit_series(station: str, files: str, jumps: str = "", flicker: bool = False)
 
 # ---------------------------------------------------------------- server
 
-READ_TOOLS = (environment, list_files, read_file, read_panel, program_help, bpe_status, station_series)
+READ_TOOLS = (environment, list_files, read_file, read_panel, program_help, search_docs, bpe_status, station_series)
 FAILURES = (ValueError, RuntimeError, OSError, EOFError, KeyError, re.error, zlib.error, statistics.StatisticsError)
 
 
