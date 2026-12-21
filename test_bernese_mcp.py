@@ -184,9 +184,21 @@ def test_run_bpe_is_off_by_default():
 
 def test_run_bpe_without_confirm_only_describes_the_run():
     os.environ["BERNESE_MCP_ALLOW_RUN"] = "1"
+    saved, b._bpe_procs = b._bpe_procs, lambda env: []  # independent of BPEs running on this machine
     try:
         assert b.run_bpe("PPP", "EXAMPLE", 2019, "0440").startswith("DRY RUN, nothing started. Would run PPP.PCF on campaign EXAMPLE")
     finally:
+        b._bpe_procs = saved
+        os.environ.pop("BERNESE_MCP_ALLOW_RUN")
+
+
+def test_run_bpe_refuses_while_a_bpe_is_running():
+    os.environ["BERNESE_MCP_ALLOW_RUN"] = "1"
+    saved, b._bpe_procs = b._bpe_procs, lambda env: ["4242 perl RUNBPE.pm"]
+    try:
+        assert b.run_bpe("PPP", "EXAMPLE", 2019, "0440", confirm=True).startswith("refused: a BPE or Bernese program is running now")
+    finally:
+        b._bpe_procs = saved
         os.environ.pop("BERNESE_MCP_ALLOW_RUN")
 
 
