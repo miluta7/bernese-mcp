@@ -165,7 +165,8 @@ server.
 bernese-mcp is by Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)). The code was written with
 Claude (Anthropic) in Claude Code.
 
-If you use bernese-mcp, please cite it:
+If you use bernese-mcp, please cite it through its Zenodo DOI, which covers all versions:
+[10.5281/zenodo.25475589](https://doi.org/10.5281/zenodo.25475589).
 
 ```bibtex
 @software{bernese_mcp_2026,
@@ -173,6 +174,8 @@ If you use bernese-mcp, please cite it:
   author  = {Dulea-Flueras, Miluta},
   year    = {2026},
   version = {0.2.1},
+  publisher = {Zenodo},
+  doi     = {10.5281/zenodo.25475589},
   url     = {https://github.com/miluta7/bernese-mcp},
 }
 ```
