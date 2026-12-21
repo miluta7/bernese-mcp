@@ -5,7 +5,7 @@ title: "bernese-mcp: A Model Context Protocol server for the Bernese GNSS Softwa
 authors:
   - family-names: Dulea-Flueras
     given-names: Miluta
-version: 0.4.0
+version: 0.5.0
 date-released: 2026-12-21
 doi: 10.5281/zenodo.25475589
 license: MIT

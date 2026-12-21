@@ -453,9 +453,12 @@ def test_set_panel_option_refuses_while_a_bpe_is_running():
         sta.parent.mkdir(parents=True, exist_ok=True)
         sta.write_bytes(before := b"kept\n")
         assert b.write_file(str(sta), "busy", confirm=True).startswith("refused: a BPE") and sta.read_bytes() == before
-        b.create_campaign("BUSYCAMP", confirm=True)
+        assert b.create_campaign("BUSYCAMP", confirm=True).startswith("refused: a BPE")
+        assert not os.path.exists(f"{TMP}/CAMPAIGN54/BUSYCAMP")
+        os.makedirs(f"{TMP}/CAMPAIGN54/BUSYCAMP/RAW")
         assert b.import_files("BUSYCAMP", "RAW", "${D}/RINEX/*.19O", confirm=True).startswith("refused: a BPE")
         assert not os.listdir(f"{TMP}/CAMPAIGN54/BUSYCAMP/RAW")
+        assert b.download("https://igs.bkg.bund.de/root/x/BUSY.ERP", "${D}").startswith("refused: a BPE")
     finally:
         del os.environ["BERNESE_MCP_ALLOW_WRITE"]
         b._bpe_procs = real
@@ -861,6 +864,133 @@ def test_tools_that_write_leave_the_log_backups_and_read_only_files_alone():
         assert locked.read_text() == "fixed\n"
     finally:
         os.chmod(locked, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_the_operators_rules_reach_the_model_and_their_files_stay_protected():
+    rules = Path(TMP, "GPSUSER54/RULES.md")  # inside the tree, so only the rules check keeps it safe
+    rules.write_text("Never change the reference coordinates without asking.\n")
+    os.environ.update(BERNESE_MCP_RULES=str(rules), BERNESE_MCP_PROTECT=os.pathsep.join(["${P}/EXAMPLE/STA/*.CRD", "${D}/REF"]))
+    os.makedirs(f"{TMP}/DATAPOOL/REF", exist_ok=True)
+    try:
+        assert "Never change the reference coordinates" in b._instructions()
+        env_text = b.environment()
+        assert "the operator's rules" in env_text and "Never change the reference" in env_text and "BERNESE_MCP_PROTECT" in env_text
+        for path in ("${P}/EXAMPLE/STA/NEW.CRD", "${D}/REF/X.CRD", str(rules)):
+            message = _write_allowed(lambda: _refusal(b.write_file, path, "x\n", "", True))
+            assert message and ("protected by the operator" in message or "rules file" in message), (path, message)
+        os.makedirs(f"{TMP}/DATAPOOL/NEWCRD", exist_ok=True)
+        Path(TMP, "DATAPOOL/NEWCRD/A.CRD").write_text("coordinates\n")
+        assert "protected by the operator" in _write_allowed(lambda: _refusal(b.import_files, "EXAMPLE", "STA", "${D}/NEWCRD/*"))
+        assert "protected by the operator" in _write_allowed(
+            lambda: _refusal(b.download, "https://igs.bkg.bund.de/x/REF.CRD", "${P}/EXAMPLE/STA"))  # the file, not the folder
+        assert _write_allowed(lambda: b.write_file("${P}/EXAMPLE/STA/NEW.STA", "x\n")).startswith("DRY RUN")  # not protected
+        os.environ["BERNESE_MCP_PROTECT"] += os.pathsep + "${U}/OPT/TEST_GEN" + os.pathsep + "${P}/LOCKEDCAMP"
+        assert "protected by the operator" in _write_allowed(lambda: _refusal(b.set_panel_option, TEST_PANEL, "MINEL", "5", True))
+        assert "protected by the operator" in _write_allowed(lambda: _refusal(b.create_campaign, "LOCKEDCAMP", True))
+    finally:
+        for k in ("BERNESE_MCP_RULES", "BERNESE_MCP_PROTECT"):
+            os.environ.pop(k, None)
+    assert "operator" not in b._instructions()
+
+
+def test_the_tools_that_act_wait_while_the_operators_own_jobs_run():
+    os.environ["BERNESE_MCP_ALLOW_WRITE"] = "1"  # the real busy check, not _write_allowed's stand-in
+    try:
+        if os.name == "nt":  # no command lines of other programs: the tools that act stay off
+            os.environ["BERNESE_MCP_BUSY"] = "anything"
+            assert "cannot be read on Windows" in b.write_file("${P}/EXAMPLE/STA/BUSY.STA", "x\n", "", True)
+            return
+        job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "my_chain_job.sh", "--password=s3cret"])
+        try:
+            time.sleep(0.3)
+            for pattern in (r"my_chain_job\.sh", r"^\S*python\S* -c import"):  # anchored: the command line, not the pid
+                os.environ["BERNESE_MCP_BUSY"] = pattern
+                message = b.write_file("${P}/EXAMPLE/STA/BUSY.STA", "x\n", "", True)
+                assert message.startswith("refused") and "BERNESE_MCP_BUSY" in message, (pattern, message)
+                assert "s3cret" not in message  # only the part that matched is shown
+        finally:
+            job.kill()
+            job.wait()
+        os.environ["BERNESE_MCP_BUSY"] = "test_bernese_mcp"  # the server's own command line and its parents
+        assert b.write_file("${P}/EXAMPLE/STA/BUSY.STA", "x\n").startswith("DRY RUN")
+    finally:
+        os.environ.pop("BERNESE_MCP_BUSY", None)
+        os.environ.pop("BERNESE_MCP_ALLOW_WRITE")
+    assert _write_allowed(lambda: b.write_file("${P}/EXAMPLE/STA/BUSY.STA", "x\n")).startswith("DRY RUN")
+
+
+def test_a_broken_busy_pattern_stops_the_tools_that_act_but_not_environment():
+    os.environ.update(BERNESE_MCP_BUSY=r"run_chain(\.sh", BERNESE_MCP_ALLOW_WRITE="1")
+    try:
+        assert "not a valid regular expression" in b.environment()
+        assert "not a valid regular expression" in _refusal(b.write_file, "${P}/EXAMPLE/STA/BUSY.STA", "x\n", "", True)
+    finally:
+        os.environ.pop("BERNESE_MCP_BUSY")
+        os.environ.pop("BERNESE_MCP_ALLOW_WRITE")
+
+
+def test_protection_holds_against_links_case_and_streams():
+    os.environ["BERNESE_MCP_PROTECT"] = os.pathsep.join(["${P}/*/STA/*.CRD", "${U}/PAN/MENU_CMP.INP", "${P}/LOCKED*"])
+    try:
+        refuse = lambda *a: _write_allowed(lambda: _refusal(b.write_file, *a))
+        assert "protected" in refuse("${P}/EXAMPLE/sta/new.crd", "x\n")  # another case of the same name
+        assert "protected" in _write_allowed(lambda: _refusal(b.create_campaign, "LOCKEDX", True))
+        assert "protected" in _write_allowed(lambda: _refusal(b.create_campaign, "FREECAMP", True))  # writes MENU_CMP.INP
+        if os.name == "nt":
+            assert "no ':'" in refuse("${P}/EXAMPLE/STA/NEW.CRD::$DATA", "x\n")
+        os.makedirs(f"{TMP}/DATAPOOL/LINKTARGET/STA", exist_ok=True)
+        Path(TMP, "DATAPOOL/LINKTARGET/STA/REAL.CRD").write_text("real\n")
+        try:
+            os.symlink(f"{TMP}/DATAPOOL/LINKTARGET", f"{TMP}/CAMPAIGN54/LINKCAMP", target_is_directory=True)
+            os.symlink(f"{TMP}/DATAPOOL/LINKTARGET/STA/REAL.CRD", f"{TMP}/CAMPAIGN54/EXAMPLE/STA/LINKED.CRD")
+        except (OSError, NotImplementedError):
+            return  # ponytail: no symlinks without privileges on Windows; the Linux run covers this
+        try:
+            assert "protected" in refuse("${P}/LINKCAMP/STA/NEW.CRD", "x\n")  # a link after the wildcard
+            assert "protected" in refuse("${P}/EXAMPLE/STA/LINKED.CRD", "x\n")  # the protected name is a link
+            assert "protected" in refuse("${D}/LINKTARGET/STA/REAL.CRD", "x\n")  # its real name, free by pattern
+            assert Path(TMP, "DATAPOOL/LINKTARGET/STA/REAL.CRD").read_text() == "real\n"
+        finally:
+            os.remove(f"{TMP}/CAMPAIGN54/EXAMPLE/STA/LINKED.CRD")
+            os.remove(f"{TMP}/CAMPAIGN54/LINKCAMP") if os.name != "nt" else os.rmdir(f"{TMP}/CAMPAIGN54/LINKCAMP")
+    finally:
+        os.environ.pop("BERNESE_MCP_PROTECT")
+
+
+def test_protect_patterns_that_could_match_nothing_stop_writing():
+    for pattern in ("relative/STA", "$P/EXAMPLE/STA", "${HOME}/x"):
+        os.environ["BERNESE_MCP_PROTECT"] = pattern
+        try:
+            message = _write_allowed(lambda: _refusal(b.write_file, "${P}/EXAMPLE/STA/FREE.STA", "x\n"))
+            assert message and "no absolute path" in message, (pattern, message)
+            assert "no absolute path" in b.environment()
+        finally:
+            os.environ.pop("BERNESE_MCP_PROTECT")
+
+
+def test_the_rules_file_is_read_once_checked_and_an_unreadable_one_stops_the_tools_that_act():
+    rules = Path(TMP, "GPSUSER54/RULES_U16.md")
+    rules.write_bytes("Keep the reference frame IGS20.\n".encode("utf-16"))
+    os.environ["BERNESE_MCP_RULES"] = str(rules)
+    try:
+        assert "Keep the reference frame IGS20." in b._instructions()  # UTF-16, as PowerShell 5.1 writes it
+        rules.write_bytes("Anything goes.\n".encode("utf-16"))
+        shown = b.environment()
+        assert "Keep the reference frame IGS20." in shown and "Anything goes" not in shown and "restart the server" in shown
+        for path, content, why in (("MISSING.md", None, "not a readable file"), ("BIG.md", b"x" * 20_001, "over 20000 bytes"),
+                                   ("CP.md", "Regulă\n".encode("cp1250"), "not UTF-8")):
+            f = Path(TMP, "GPSUSER54", path)
+            if content is not None:
+                f.write_bytes(content)
+            os.environ.update(BERNESE_MCP_RULES=str(f), BERNESE_MCP_ALLOW_WRITE="1")
+            try:
+                assert why in b._instructions() and why in b.environment(), path
+                message = b.write_file("${P}/EXAMPLE/STA/FREE.STA", "x\n", "", True)
+                assert message.startswith("refused") and why in message, (path, message)
+            finally:
+                os.environ.pop("BERNESE_MCP_ALLOW_WRITE")
+    finally:
+        os.environ.pop("BERNESE_MCP_RULES")
 
 
 if __name__ == "__main__":

@@ -128,6 +128,9 @@ Mount them read-only unless you enable the tools that act.
 | `BERNESE_MCP_ALLOW_RUN` | `1` enables `run_bpe`, `run_program` and `stop_bpe` |
 | `BERNESE_MCP_ALLOW_SHELL` | `1` enables `run_command` (and `stop_bpe`, for the commands it starts) |
 | `BERNESE_MCP_HOSTS` | More servers `download` may use, comma-separated host names (HTTPS only). `host/path` allows only that path on the host |
+| `BERNESE_MCP_RULES` | Your own rules, a text file given to the model (see [Your own rules](#your-own-rules)) |
+| `BERNESE_MCP_PROTECT` | Paths the tools that write never write: absolute glob patterns, separated like `BERNESE_MCP_ROOTS`; a folder covers what it holds |
+| `BERNESE_MCP_BUSY` | A regular expression for your own jobs' command lines: while one runs, the tools that act refuse, as during a BPE (Linux and macOS; on Windows they stay off) |
 
 ## Doing the work
 
@@ -175,6 +178,45 @@ server that sends you to a login page is refused: CDDIS needs an Earthdata accou
 downloads from there. A URL ending in `/` lists that folder without asking for `confirm`, as it writes
 nothing; for AIUB, whose files are in an S3 bucket, it asks the bucket for the list. Other servers are
 added with `BERNESE_MCP_HOSTS`.
+
+## Your own rules
+
+Every installation has rules the server cannot know: which campaign is the reference, which scripts
+start the processing, what must never be changed without asking. Write them in a text file and give it
+to the server with `BERNESE_MCP_RULES`. The model gets the file when it connects (as the server's
+instructions, which MCP clients add to the model's context) and again at the end of every `environment`
+answer. Both give the text the server read when it started: after you change the file, `environment` says
+so, and the change applies once the server is restarted. The file is UTF-8 or UTF-16 text of at most
+20 000 bytes. While it cannot be read, the tools that act stay off.
+
+The model follows rules; it can also misread them. What the server can enforce, it enforces:
+
+```sh
+BERNESE_MCP_RULES=/data/bernese/MCP_RULES.md
+BERNESE_MCP_PROTECT='/data/bernese/DATAPOOL/REF*:/data/bernese/*/SOL/FIN_*:/data/bernese/*.sh'
+BERNESE_MCP_BUSY='run_chain\.sh|my_daily\.py'
+```
+
+- `BERNESE_MCP_PROTECT`: these paths are never written by `set_panel_option`, `write_file`,
+  `create_campaign`, `import_files` or `download`, and neither is the rules file.
+  - Each pattern must be an absolute path once `${P}`, `${D}` and the other Bernese variables are filled
+    in; a relative one, or one with another variable or `~`, stops all writing until it is fixed.
+  - `*` also crosses folders: `/data/bernese/*.sh` covers every `.sh` below `/data/bernese`.
+  - Matching ignores letter case, since macOS, Windows and network drives do. Links are followed both
+    ways: a protected file is not reached through a link, and a link's name is protected too.
+- `BERNESE_MCP_BUSY`: while a command line matching it runs, `set_panel_option`, `write_file`,
+  `create_campaign`, `import_files`, `download`, `run_program` and `run_bpe` refuse, as during a BPE.
+  - The pattern is searched in the whole command line, without the process id; the server's own process
+    and the ones that started it don't count. A refusal shows the program and the part that matched,
+    not the whole command line.
+  - It works on Linux and macOS. Windows doesn't show the server other programs' command lines, so there
+    the tools that act stay off while it is set.
+  - A pattern that is not a valid regular expression keeps the tools that act off and says why.
+- Not covered:
+  - what a program, a BPE or `run_command` does: a program writes where its panel says, and a shell can
+    do anything, so keep `run_command` off where the rules matter;
+  - the server's own files: the change log, the backup it makes next to a file it changes, and its
+    logs and filled-in panels in `${U}/WORK` and the campaign's BPE folder.
 
 ## Documentation search
 
@@ -238,7 +280,8 @@ server.
   what matters. The other tools need no shell: arguments are validated, the BPE is started through the
   interface documented in `${BPE}/startBPE.pm`, a program through the menu as `RUNBPE.pm` does it.
 - **Production systems.** Leave the switches off where your own scripts run the processing, or give the
-  assistant its own copy of the user area and campaigns.
+  assistant its own copy of the user area and campaigns. If you do switch them on there, give the server
+  your rules, protected paths and jobs ([Your own rules](#your-own-rules)).
 - **Files can carry instructions.** RINEX headers, site logs, downloaded products and mail archives are
   written by others, and a model may follow text in them that reads like an instruction (prompt injection). The tool
   descriptions tell the model that file content is data. That helps, but it is no guarantee. The real
@@ -272,12 +315,16 @@ server.
   2 818 of the 2 901 help options, the `program_help` call it suggests returns that option's help first;
   for the other 83 it comes after an option that mentions the same keyword. PDF pages with pypdf 6.
   Four threads searching while a fifth kept changing a document: 262 searches, no error.
-- The MCP protocol layer with the `mcp` library 1.28 and 2.3, with and without pytrf.
+- The MCP protocol layer with the `mcp` library 1.28 and 2.3, with and without pytrf. The operator's rules
+  arrive with the server's instructions at connect with `mcp` 1.30 and 2.3.
+- `BERNESE_MCP_PROTECT` with a production rules file: 14 patterns checked against 15 real paths of a
+  Bernese 5.4 machine (reference frame, published solutions, scripts, GLOBAL, mounts, a case variant),
+  all as intended, in 2.8 ms per write.
 - Time series on 1 095 daily SINEX files (3 years, one station):
   - `station_series` and pytrf agree within 0.25 mm/yr with white noise, and within 0.6 mm/yr with flicker noise.
   - Both are within 1.5 mm/yr of a 23-year TRF stack of the same network.
   - Flicker noise raises the velocity sigmas about tenfold, to 0.3 mm/yr horizontal and 1.8 mm/yr up.
-- The 69 checks in `test_bernese_mcp.py` use a small made-up Bernese tree and need no installation. Run
+- The 75 checks in `test_bernese_mcp.py` use a small made-up Bernese tree and need no installation. Run
   `python test_bernese_mcp.py` or `pytest`. They pass on Windows and Linux, also as root. Each check was
   seen failing once its guard was broken; the menu and the program `run_program` starts are stand-ins there.
 - Independent reviews before each release. For 0.2: path, limit and parsing bugs, all fixed except the
@@ -286,7 +333,11 @@ server.
   tokenizer gaps, all fixed. For 0.4: radio groups that span pages, options filled from a template line,
   cut-off downloads saved as complete, copies cut off by a full disk, commands that outlived their
   timeout, a missed `$(NAME)` in options with several values, and writes to the change log, backups and
-  read-only files, all fixed.
+  read-only files, all fixed. For 0.5: protected paths reached through links, other letter cases or
+  Windows stream names (`NAME::$DATA`); patterns that matched nothing; a busy pattern that broke
+  `environment`, did nothing on Windows or showed passwords from command lines; `create_campaign` and
+  `download` not waiting; two rule texts that could disagree after a change. All fixed, except that the
+  server's own files are not checked against protected paths (listed under Your own rules).
 - Windows: the checks pass, including `stop_bpe` ending a whole process tree and `run_command`. The read tools should work. `search_docs` over 5 000 notes: index built in 4.4 s, a search in
   1.9 s when nothing changed (the folder walk). The busy check does not see running processes there, and
   `run_bpe` and `run_program` are untested.
@@ -297,15 +348,14 @@ bernese-mcp is by Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)
 Claude (Anthropic) in Claude Code.
 
 If you use bernese-mcp, please cite it through its Zenodo DOI, which covers all versions:
-[10.5281/zenodo.25475589](https://doi.org/10.5281/zenodo.25475589). This version, 0.4.0, has its own DOI:
-[10.5281/zenodo.25497409](https://doi.org/10.5281/zenodo.25497409).
+[10.5281/zenodo.25475589](https://doi.org/10.5281/zenodo.25475589).
 
 ```bibtex
 @software{bernese_mcp_2026,
   title   = {bernese-mcp: A Model Context Protocol server for the Bernese GNSS Software 5.4},
   author  = {Dulea-Flueras, Miluta},
   year    = {2026},
-  version = {0.4.0},
+  version = {0.5.0},
   publisher = {Zenodo},
   doi     = {10.5281/zenodo.25475589},
   url     = {https://github.com/miluta7/bernese-mcp},
