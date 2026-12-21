@@ -1,5 +1,7 @@
 # bernese-mcp
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25475589.svg)](https://doi.org/10.5281/zenodo.25475589)
+
 A [Model Context Protocol](https://modelcontextprotocol.io) server for the
 [Bernese GNSS Software](https://www.bernese.unibe.ch) 5.4. With it, an AI assistant such as Claude
 Code, Claude Desktop or any other MCP client can look into a Bernese installation the way you do in the
