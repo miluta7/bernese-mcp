@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bernese-mcp"
-version = "0.3.0"
-description = "MCP server for the Bernese GNSS Software 5.4: campaigns, panels, help, documentation search, BPE status, station time series; optional BPE runs"
+version = "0.4.0"
+description = "MCP server for the Bernese GNSS Software 5.4: campaigns, panels, help, documentation search, BPE status, station time series; optionally edits files, downloads data and runs programs, BPEs and commands"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Miluță Dulea-Flueraș" }]

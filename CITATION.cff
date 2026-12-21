@@ -5,7 +5,7 @@ title: "bernese-mcp: A Model Context Protocol server for the Bernese GNSS Softwa
 authors:
   - family-names: Dulea-Flueras
     given-names: Miluta
-version: 0.3.0
+version: 0.4.0
 date-released: 2026-12-21
 doi: 10.5281/zenodo.25475589
 license: MIT
@@ -21,4 +21,6 @@ abstract: >-
   (campaigns, option panels, program help, PCFs, BPE status, output files), search its
   documentation and the operator's own documents (BM25, per program option), build station
   coordinate time series from daily SINEX or CRD files, fit trajectory and noise models with
-  IGN's pytrf, and, if the operator allows it, start a BPE.
+  IGN's pytrf, and, where the operator allows it, do the work: set panel options, edit Bernese
+  files, create campaigns, download products and data, run single programs, BPEs and shell
+  commands, and stop them, each with a preview, a backup and a change log.

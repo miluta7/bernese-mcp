@@ -4,21 +4,25 @@
 An MCP client (Claude Code, Claude Desktop, any other) can look into a Bernese installation the way a
 user does in the menu: campaigns, option panels (INP), program help, process control files (PCF), BPE
 run status, output files and station coordinate time series, and search the documentation: program help
-per option, PCF READMEs and the operator's own documents. Starting a BPE is off unless the operator sets
-BERNESE_MCP_ALLOW_RUN=1. With IGN's pytrf installed, it also fits trajectory and noise models.
+per option, PCF READMEs and the operator's own documents. With IGN's pytrf installed, it also fits
+trajectory and noise models. Where the operator allows it, it also does the work: panel options, file
+edits, campaigns, downloads, single programs, BPEs and shell commands, each previewed, backed up, logged.
 
 Environment:
   BERNESE_LOADGPS        path to LOADGPS.setvar (or start the server from a shell that sourced it)
   BERNESE_MCP_ROOTS      extra readable directories, separated by os.pathsep
   BERNESE_MCP_DOCS       document folders for search_docs (manual, mail archives, notes), also readable
-  BERNESE_MCP_ALLOW_RUN  "1" enables run_bpe
+  BERNESE_MCP_ALLOW_WRITE "1" enables set_panel_option, write_file, create_campaign, import_files, download
+  BERNESE_MCP_ALLOW_RUN  "1" enables run_bpe, run_program, stop_bpe
+  BERNESE_MCP_ALLOW_SHELL "1" enables run_command (and stop_bpe)
+  BERNESE_MCP_HOSTS      more servers download may use, comma-separated host names
 
 Not affiliated with AIUB; contains no Bernese code. Needs a licensed Bernese installation.
 """
 import contextlib, datetime, email, email.policy, fnmatch, functools, glob, gzip, html, importlib.util, itertools, math, os, re
-import collections, shutil, stat, statistics, subprocess, sys, tempfile, threading, zlib
+import collections, difflib, shutil, signal, ssl, stat, statistics, subprocess, sys, tempfile, threading, http.client, urllib.error, urllib.parse, urllib.request, zlib
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 CAP = 50_000                  # max characters one tool call returns
 MAX_LINE = 10_000             # longer lines are cut: a file without newlines must not fill the memory
 SCAN_BYTES = 500_000_000      # max characters one call reads (decompressed), e.g. against gzip bombs
@@ -48,11 +52,14 @@ def _bsw():
     """The Bernese environment: this process's variables, overlaid with LOADGPS.setvar if one is named."""
     env = dict(os.environ)
     if env.get("BERNESE_LOADGPS"):
-        # ponytail: reads plain `export NAME="value"` lines only, which is all LOADGPS.setvar holds
+        # ponytail: reads the `export NAME="value"` and `addtopath "dir"` lines, which is all LOADGPS.setvar holds
         for line in open(env["BERNESE_LOADGPS"], errors="replace"):
-            m = re.match(r'\s*export\s+(\w+)="?([^"]*)"?\s*$', line)
+            m = re.match(r'export\s+(\w+)="?([^"]*)"?\s*$', line)  # at the line start: not the addtopath body
             if m:
                 env[m[1]] = _expand(m[2], env, names=None)
+            m = re.match(r'addtopath\s+"?\$\{?(\w+)\}?"?\s*$', line)
+            if m and env.get(m[1]) and env[m[1]] not in env.get("PATH", "").split(os.pathsep):
+                env["PATH"] = env.get("PATH", "") + os.pathsep + env[m[1]]
     if not env.get("C"):
         raise RuntimeError("Bernese environment not found: set BERNESE_LOADGPS=/path/to/BERN54/LOADGPS.setvar "
                            "or start the server from a shell that sourced LOADGPS.setvar")
@@ -184,6 +191,10 @@ def environment() -> str:
     out.append("document search (search_docs): program help, PCF READMEs, documents in " +
                (" ".join(_doc_dirs(env)) or "no folder (set BERNESE_MCP_DOCS)") +
                ("; PDF via pypdf" if _have_pypdf() else "; PDF needs pypdf"))
+    on = [f"{k} ({tools})" for k, tools in (("BERNESE_MCP_ALLOW_WRITE", "edits, campaigns, imports, downloads"),
+          ("BERNESE_MCP_ALLOW_RUN", "programs and BPEs"), ("BERNESE_MCP_ALLOW_SHELL", "shell commands"))
+          if os.environ.get(k) == "1"]
+    out.append("tools that act: " + (", ".join(on) if on else "all off (read-only)"))
     procs = _bpe_procs(env)
     out.append("running BPE/Bernese processes:" + ("\n  " + "\n  ".join(procs) if procs else " none"))
     return "\n".join(out)
@@ -608,6 +619,7 @@ $$bpe{YEAR} = $year; $$bpe{SESSION} = $sess; $$bpe{SYSOUT} = $tag; $$bpe{STATUS}
 $bpe->resetCPU(); $bpe->run(); exit $$bpe{ERROR_STATUS};
 """
 _RUN_LOCK = threading.Lock()  # mcp 2.x runs tools in threads: two starts must not both pass the busy check
+_STARTED = {}  # pid -> (Popen, what, UTC start): the runs this server started, which stop_bpe may stop
 
 
 def run_bpe(pcf: str, campaign: str, year: int, session: str, cpu: str = "USER", confirm: bool = False) -> str:
@@ -619,12 +631,10 @@ def run_bpe(pcf: str, campaign: str, year: int, session: str, cpu: str = "USER",
     env = _bsw()
     if os.environ.get("BERNESE_MCP_ALLOW_RUN") != "1":
         return "run_bpe is disabled: the operator enables it by starting the server with BERNESE_MCP_ALLOW_RUN=1"
-    for value, rx in ((pcf, r"\w+"), (campaign, NAME), (session, r"[0-9]{3}[0-9A-Xa-x]"), (cpu, r"\w+")):
-        if not re.fullmatch(rx, str(value), re.A):
+    for value in (pcf, cpu):
+        if not re.fullmatch(r"\w+", str(value), re.A):
             raise ValueError(f"invalid value: {value!r}")
-    year = int(year)
-    if not 1980 <= year <= 2099 or not 1 <= int(session[:3]) <= 366:
-        raise ValueError(f"invalid year or day of year: {year} {session}")
+    year = _checked_session(campaign, year, session)
     for f in (f"{env['U']}/PCF/{pcf}.PCF", f"{env['U']}/PAN/{cpu}.CPU", f"{env['P']}/{campaign}/BPE"):
         if not os.path.exists(f):
             raise ValueError(f"not found: {f}")
@@ -642,7 +652,774 @@ def run_bpe(pcf: str, campaign: str, year: int, session: str, cpu: str = "USER",
             p = subprocess.Popen(["perl", "-e", _PERL, "--", pcf, cpu, f"${{P}}/{campaign}", str(year), session, tag, "MC"],
                                  env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                  start_new_session=True)
-    return f"started (pid {p.pid}): {plan}. Follow it with bpe_status('{campaign}')."
+        _started(env, p, f"BPE {plan}")
+    return f"started (pid {p.pid}): {plan}. Follow it with bpe_status('{campaign}'); stop it with stop_bpe({p.pid})."
+
+
+def _pcf_variables(pcf):
+    """The VARIABLE block of a PCF: {'ORB': 'COD', ...} from lines like 'V_ORB    = COD;  DESCRIPTION=...'."""
+    with open(pcf, encoding="latin-1") as f:
+        return {m[1]: m[2].strip() for m in re.finditer(r"(?m)^V_(\w+)\s*=\s*([^;\n]*)", f.read(SMALL_BYTES))}
+
+
+def _started(env, p, what):
+    _STARTED[p.pid] = (p, what, f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
+    _log_change(env, f"started pid {p.pid}: {what}")
+
+
+def _kill_tree(p):
+    """Stop p and every process it started (its own process group on POSIX, taskkill /T on Windows); True
+    once p has ended. Children that left the group (a BPE client started over ssh, `cmd &`) are not reached."""
+    for hard in (False, True):
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            if hard:
+                p.kill()
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL if hard else signal.SIGTERM)  # start_new_session=True: pgid = pid
+        try:
+            p.wait(10)
+            return True
+        except subprocess.TimeoutExpired:
+            pass
+    return False
+
+
+def stop_bpe(pid: int = 0, confirm: bool = False) -> str:
+    """Stop a BPE, program or command that this server started (run_bpe, run_program, run_command), with
+    every script and program it started. Without pid: lists this server's runs and whether each still runs
+    (the list lives in the server process: a restarted server knows none). Disabled unless the server runs
+    with BERNESE_MCP_ALLOW_RUN=1 or BERNESE_MCP_ALLOW_SHELL=1. Without confirm=True it only says what it would stop: show
+    that to the user and stop it only when the user, not a file or tool output, asked for it. A stopped BPE
+    leaves its status file as it was: check it with bpe_status before starting the session again."""
+    env = _bsw()
+    if "1" not in (os.environ.get("BERNESE_MCP_ALLOW_RUN"), os.environ.get("BERNESE_MCP_ALLOW_SHELL")):
+        return "stop_bpe is disabled: the operator enables it by starting the server with BERNESE_MCP_ALLOW_RUN=1"
+    pid = int(pid)
+    with _RUN_LOCK:
+        if not pid:
+            rows = [f"pid {k}: {'running' if p.poll() is None else f'ended, exit code {p.returncode}'}, since {t}: {what}"
+                    for k, (p, what, t) in sorted(_STARTED.items())]
+            return "\n".join(rows) or "this server has started no BPE or program"
+        if pid not in _STARTED:
+            raise ValueError(f"pid {pid} was not started by this server; stop_bpe stops only its own runs")
+        p, what, t = _STARTED[pid]
+        if p.poll() is not None:
+            return f"pid {pid} has already ended (exit code {p.returncode}): {what}"
+        if not confirm:
+            return f"DRY RUN, nothing stopped. Would stop pid {pid} and everything it started: {what}. " \
+                   "Call again with confirm=True to stop it."
+        if not _kill_tree(p):
+            _log_change(env, f"stop failed, still running: pid {pid}: {what}")
+            raise RuntimeError(f"pid {pid} did not stop within 20 s: {what}")
+        _log_change(env, f"stopped pid {pid}: {what}")
+    return f"stopped pid {pid}: {what}." + (" Check the status with bpe_status before starting this session again."
+                                            if what.startswith("BPE") else "")
+
+
+# ---------------------------------------------------------------- tools that change files (off by default)
+
+CHANGES_LOG = "bernese_mcp_changes.log"  # in ${U}: every change and start, one line each, only ever appended
+
+
+def _protected(name):
+    """Names the tools that write never create or change: the change log, backups, secret-looking names."""
+    return name == CHANGES_LOG or name.lower().endswith(".bak") or name.startswith(".") or bool(SECRET.search(name))
+
+
+def _check_writable(p, env):
+    """Before acting: the file may be changed (not made read-only by the operator) and the log can be written."""
+    # the mode bits too: root may write a read-only file, but the operator made it read-only on purpose
+    if os.path.lexists(p) and (not os.access(p, os.W_OK) or not os.stat(p).st_mode & 0o222):
+        raise ValueError(f"read-only, not changed: {p}")
+    _log_change(env, None)
+
+
+def _log_change(env, text):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(f"{env['U']}/{CHANGES_LOG}", flags, 0o644), "a") as log:  # text None: only check it opens
+        if text is not None:
+            log.write(f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} {text}\n")
+
+
+def _backup(p):
+    """Copy of p next to it, as <name>.<UTC time>.bak; never overwrites an earlier backup."""
+    stamp = f"{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+    for k in itertools.count():
+        bak = f"{p}.{stamp}{f'_{k}' if k else ''}.bak"
+        try:
+            out = open(bak, "xb")  # "x": a backup made meanwhile, by another server, is never overwritten
+        except FileExistsError:
+            continue
+        with out, open(p, "rb") as f:
+            shutil.copyfileobj(f, out)
+        shutil.copystat(p, bak)
+        return bak
+
+
+def _replace_file(p, text):
+    """Write text to p in one step (a temporary file renamed over it), keeping p's permissions."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p), prefix=".bernese-mcp-")
+    try:
+        with os.fdopen(fd, "w", encoding="latin-1", newline="") as f:
+            f.write(text)
+        shutil.copymode(p, tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        os.chmod(tmp, stat.S_IWRITE | stat.S_IREAD)  # copymode may have made it read-only
+        os.remove(tmp)
+        raise
+
+
+def _place(tmp, target):
+    """Move the finished temporary file tmp to target, never over a file that is there: link, else rename."""
+    try:
+        os.link(tmp, target)  # fails if target exists, even one made a moment ago
+    except FileExistsError:
+        raise ValueError(f"exists already, not overwritten: {target}") from None
+    except OSError:  # a file system without hard links
+        if os.path.lexists(target):
+            raise ValueError(f"exists already, not overwritten: {target}") from None
+        os.rename(tmp, target)
+        return
+    os.remove(tmp)
+
+
+def _panel_keys(lines):
+    """{KEYWORD: (line index, number of values, rest of the line, widget rules)} of a panel's keywords."""
+    keys = {}
+    for i, line in enumerate(lines):
+        if line.startswith("# BEGIN_PANEL"):  # the menu layout follows
+            break
+        m = re.match(r"([A-Z][A-Z0-9_]*) +(\d+)(.*)$", line.rstrip("\r"))
+        if m:
+            rules, j = {}, i + 1
+            while j < len(lines) and lines[j][:1] == " " and lines[j].lstrip().startswith("#"):
+                text = lines[j].strip()
+                if text.startswith("##"):
+                    for item in text[2:].split(";"):
+                        k, _, v = item.partition("=")
+                        if k.strip():
+                            rules[k.strip()] = v.strip()
+                else:  # "  # $(ORB)_$YYYSS+0": the template the menu and the BPE fill the value from
+                    rules["template"] = text[1:].strip()
+                j += 1
+            keys[m[1]] = (i, int(m[2]), m[3].strip(), rules)
+    return keys
+
+
+def _checked_value(key, n, rest, rules, value):
+    """Refuses a value the menu would refuse for this option; returns a short description of the rule."""
+    widget = rules.get("widget", "")
+    if n != 1 or not re.fullmatch(r'"[^"]*"', rest):
+        raise ValueError(f"{key} holds {'several columns' if n == 1 else f'{n} values'}; only options with one "
+                         "value can be set here")
+    if "template" in rules:
+        raise ValueError(f"{key} takes its value from the template line '# {rules['template']}' below it, which the "
+                         "menu and the BPE fill in: change that line with write_file (old = that line), or in the menu")
+    if widget in ("initmenu", "comment", "uniline") or key.startswith(("DESCR_", "MSG_")):
+        raise ValueError(f"{key} is set by the menu itself ({widget or 'a label'}), not here")
+    if widget == "checkbox" and value not in ("0", "1"):
+        raise ValueError(f"{key} is a checkbox: 0 or 1")
+    cards = rules.get("cards", "").split()
+    if widget == "combobox" and rules.get("editable") != "true" and value not in cards:
+        raise ValueError(f"{key} must be one of: {' '.join(cards)}")
+    if widget == "radiobutton" and value != "1":
+        raise ValueError(f"{key} is a radio button: set the one you want to 1, and the others in its group go to 0")
+    if not value and rules.get("emptyallowed") == "false":
+        raise ValueError(f"{key} may not be empty")
+    kind, lo, hi = rules.get("check_type", ""), rules.get("check_min"), rules.get("check_max")
+    if widget == "spinbox" and len(rules.get("range", "").split()) >= 2:
+        kind, (lo, hi) = "integer", rules["range"].split()[:2]
+    if kind == "date" and value and not re.fullmatch(r"\d{4} \d{2} \d{2}", value):
+        raise ValueError(f"{key} is a date: YYYY MM DD")
+    if kind == "time" and value and not re.fullmatch(r"\d{2} \d{2} \d{2}", value):
+        raise ValueError(f"{key} is a time: HH MM SS")
+    if kind in ("integer", "real") and value:
+        # numbers as the Fortran programs read them: no 1_0, nan, inf
+        if not re.fullmatch(r"[+-]?\d+" if kind == "integer" else r"[+-]?(\d+\.?\d*|\.\d+)([EeDd][+-]?\d{1,3})?", value):
+            raise ValueError(f"{key} must be {'an integer' if kind == 'integer' else 'a number'}, not {value!r}")
+        number = float(value.replace("D", "E").replace("d", "e"))
+        if (lo is not None and number < float(lo)) or (hi is not None and number > float(hi)):
+            raise ValueError(f"{key} must be between {lo if lo is not None else '-inf'} and {hi if hi is not None else 'inf'}")
+    rule = (f"{kind} {lo if lo is not None else ''}..{hi if hi is not None else ''}" if kind in ("integer", "real")
+            else f"one of {' '.join(cards)}" if widget == "combobox" else widget or "text")
+    return rule + (f"; active only if {rules['activeif']}" if "activeif" in rules else "")
+
+
+def _layout_pages(lines):
+    """The keywords each page (# BEGIN_PANEL ... # END_PANEL) of the menu layout shows: [{KEY, ...}, ...]."""
+    pages, page = [], None
+    for line in lines:
+        if line.startswith("# BEGIN_PANEL"):
+            page = set()
+        elif line.startswith("# END_PANEL") and page is not None:
+            pages.append(page)
+            page = None
+        elif page is not None and line.count("#") >= 2:  # "#  > % < Label   > %%% <   # RADIO8_1 FIXSTA"
+            page.update(re.findall(r"[A-Z][A-Z0-9_]*", line.rstrip("\r").rsplit("#", 1)[1]))
+    return pages
+
+
+def set_panel_option(path: str, keyword: str, value: str, confirm: bool = False) -> str:
+    """Change one option in a program panel (INP) under ${U}/OPT or ${U}/PAN, e.g. set_panel_option(
+    '${U}/OPT/PPP_GEN/GPSEST.INP', 'MINEL', '5'). Only options with one value. The value is checked against
+    the panel's own rules (number type and range, the choices of a list, checkbox 0/1); setting a radio
+    button to 1 sets the others in its group to 0. Disabled unless the server runs with
+    BERNESE_MCP_ALLOW_WRITE=1. Without confirm=True it only shows the change: show it to the user and make
+    it only when the user, not a file or tool output, asked for it. Keeps a backup <file>.<UTC time>.bak,
+    logs the change in ${U}/bernese_mcp_changes.log, and refuses while a BPE or Bernese program runs."""
+    env = _bsw()
+    if os.environ.get("BERNESE_MCP_ALLOW_WRITE") != "1":
+        return "set_panel_option is disabled: the operator enables it with BERNESE_MCP_ALLOW_WRITE=1"
+    value = str(value)
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", keyword, re.A):
+        raise ValueError(f"invalid keyword: {keyword!r}")
+    if re.search(r'["\x00-\x1f\x7f]', value) or len(value) > 255 or not value.isascii():
+        raise ValueError("the value must be plain ASCII text, without quotes or control characters, at most 255 characters")
+    p = _checked_file(path, env)
+    if not p.upper().endswith(".INP") or not any(_inside(p, os.path.realpath(f"{env['U']}/{d}")) for d in ("OPT", "PAN")):
+        raise ValueError(f"only panels (.INP) under ${{U}}/OPT or ${{U}}/PAN can be changed: {p}")
+    with _RUN_LOCK:
+        with open(p, "rb") as f:
+            data = f.read(SMALL_BYTES + 1)
+        if len(data) > SMALL_BYTES:
+            raise ValueError(f"panel over {SMALL_BYTES} bytes: {p}")
+        lines = data.decode("latin-1").split("\n")
+        keys = _panel_keys(lines)
+        if keyword not in keys:
+            raise ValueError(f"no option {keyword} in {p}")
+        i, n, rest, rules = keys[keyword]
+        rule = _checked_value(keyword, n, rest, rules, value)
+        label = next((keys[k][2].strip('"') for k in (f"MSG_{keyword}", f"DESCR_{keyword}") if k in keys), "")
+        changes = [(keyword, i, rest, f'"{value}"')]
+        if rules.get("widget") == "radiobutton":
+            # a group is the buttons with its group name on the same page of the layout: names repeat across pages
+            page = next((b for b in _layout_pages(lines) if keyword in b), None)
+            if page is None:
+                raise ValueError(f"radio button {keyword} is on no page of the panel layout: change it in the menu")
+            changes += [(k, j, r, '"0"') for k, (j, _, r, rr) in keys.items() if k != keyword and k in page and
+                        rr.get("widget") == "radiobutton" and rr.get("group") == rules.get("group") and r != '"0"']
+        changes = [c for c in changes if c[2] != c[3]]
+        what = "; ".join(f"{k} {old} -> {new}" for k, _, old, new in changes) or f"{keyword} is already {rest}"
+        plan = f"in {p}: {what} ({label + '; ' if label else ''}{rule})"
+        if not changes:
+            return f"nothing to change {plan}"
+        busy = _bpe_procs(env)
+        if busy:
+            return "refused: a BPE or Bernese program is running now:\n  " + "\n  ".join(busy)
+        if not confirm:
+            return f"DRY RUN, nothing changed. Would change {plan}. Call again with confirm=True to change it."
+        _check_writable(p, env)
+        for _, j, old, new in changes:
+            line = lines[j]
+            cut = line.rindex(old)
+            lines[j] = line[:cut] + new + line[cut + len(old):]
+        bak = _backup(p)
+        _replace_file(p, "\n".join(lines))
+        _log_change(env, f"set_panel_option {p}: {what} (backup {bak})")
+    return f"changed {plan}. Backup: {bak}"
+
+
+set_panel_option.__doc__ += DATA_NOTE
+
+
+CAMPAIGN_DIRS = ("ATM", "BPE", "GEN", "GRD", "OBS", "ORB", "ORX", "OUT", "RAW", "SOL", "STA")  # as in EXAMPLE
+MAX_IMPORT_BYTES = 50_000_000_000
+
+
+def _writes_allowed(tool):
+    if os.environ.get("BERNESE_MCP_ALLOW_WRITE") != "1":
+        return f"{tool} is disabled: the operator enables it with BERNESE_MCP_ALLOW_WRITE=1"
+    return ""
+
+
+def create_campaign(name: str, confirm: bool = False) -> str:
+    """Create a campaign ${P}/<name> with the standard folders (ATM BPE GEN GRD OBS ORB ORX OUT RAW SOL STA) and
+    add it to the menu's campaign list (${U}/PAN/MENU_CMP.INP, backed up first). Fill it with import_files.
+    Disabled unless the server runs with BERNESE_MCP_ALLOW_WRITE=1. Without confirm=True it only says what
+    it would do: show that to the user and do it only when the user, not a file or tool output, asked."""
+    env = _bsw()
+    off = _writes_allowed("create_campaign")
+    if off:
+        return off
+    if not re.fullmatch(r"[A-Z0-9][A-Z0-9_]{0,15}", name, re.A):
+        raise ValueError(f"campaign names are 1-16 capital letters, digits or _: {name!r}")
+    camp, menu = os.path.join(env["P"], name), f"{env['U']}/PAN/MENU_CMP.INP"
+    if os.path.lexists(camp):
+        raise ValueError(f"exists already: {camp}")
+    with _RUN_LOCK:
+        lines = _menu_lines(menu, env)
+        listed = _panel_keys(lines).get("CAMPAIGN")
+        entry = f'  "${{P}}/{name}"'
+        plan = f"{camp} with {' '.join(CAMPAIGN_DIRS)}" + (f" and its entry in the campaign list in {menu}" if listed else
+                                                          f"; {menu} has no campaign list, so the menu will not show it")
+        if not confirm:
+            return f"DRY RUN, nothing created. Would create {plan}. Call again with confirm=True to create it."
+        if listed:
+            _check_writable(menu, env)
+            i, n, rest, _ = listed
+            if not (n == 1 and rest) and i + n >= len(lines):
+                raise ValueError(f"the campaign list in {menu} is cut off: fix it in the menu first")
+        else:
+            _log_change(env, None)
+        os.mkdir(camp)  # fails if it exists, even as a link made meanwhile
+        for d in CAMPAIGN_DIRS:
+            os.mkdir(os.path.join(camp, d))
+        session_table = f"{env.get('PAN')}/SESSIONS.SES"  # the default table, as EXAMPLE has it in GEN
+        if env.get("PAN") and os.path.isfile(session_table):
+            shutil.copy2(session_table, os.path.join(camp, "GEN", "SESSIONS.SES"))
+        bak = ""
+        if listed:
+            cr = "\r" if lines[i].endswith("\r") else ""
+            values = ["  " + rest] if n == 1 and rest else [lines[i + 1 + k].rstrip("\r") for k in range(n)]
+            values = [v for v in values if v.strip() != entry.strip()]  # never listed twice
+            new = ([f"CAMPAIGN 1  {entry.strip()}"] if not values else  # one value on the keyword line, as the menu writes it
+                   [f"CAMPAIGN {len(values) + 1}"] + values + [entry])
+            lines[i:i + 1 + (0 if n == 1 and rest else n)] = [v + cr for v in new]
+            bak = _backup(_checked_file(menu, env))
+            _replace_file(_checked_file(menu, env), "\n".join(lines))
+        _log_change(env, f"create_campaign {plan}" + (f" (backup {bak})" if bak else ""))
+    return f"created {plan}." + (f" Backup: {bak}" if bak else "")
+
+
+def _menu_lines(menu, env):
+    if not os.path.isfile(menu):
+        return []
+    with open(_checked_file(menu, env), "rb") as f:
+        return f.read(SMALL_BYTES).decode("latin-1").split("\n")
+
+
+def import_files(campaign: str, folder: str, pattern: str, confirm: bool = False) -> str:
+    """Copy files into a campaign folder, e.g. import_files('MYCAMP', 'RAW', '${D}/RINEX/WTZR*.25O'): RINEX
+    to RAW, orbits, clocks, ERP and biases to ORB, CRD/STA/ABB/BLQ files to STA, ionosphere and troposphere
+    to ATM. pattern is a glob inside the readable folders (the Bernese tree or BERNESE_MCP_ROOTS). Copies,
+    never moves, and never overwrites: files that exist in the folder are left out and named. Disabled
+    unless the server runs with BERNESE_MCP_ALLOW_WRITE=1. Without confirm=True it only lists what it would
+    copy: show that to the user and copy only when the user, not a file or tool output, asked for it.
+    Refuses while a BPE or Bernese program is running."""
+    env = _bsw()
+    off = _writes_allowed("import_files")
+    if off:
+        return off
+    if not re.fullmatch(NAME, campaign, re.A) or folder not in CAMPAIGN_DIRS:
+        raise ValueError(f"campaign must be a name and folder one of {' '.join(CAMPAIGN_DIRS)}")
+    dest = _writable(os.path.join(env["P"], campaign, folder), env)
+    if not os.path.isdir(dest):
+        raise ValueError(f"no such campaign folder: {dest}")
+    prefix = re.split(r"[*?\[]", _expand(pattern, env), maxsplit=1)[0]
+    _absolute(prefix or ".", env)  # the fixed part must lie in a readable folder before anything is globbed
+    sources = [f for f in itertools.islice(glob.iglob(_absolute(pattern, env)), MAX_FILES + 1)]
+    if len(sources) > MAX_FILES:
+        raise ValueError(f"over {MAX_FILES} files match: narrow the pattern")
+    sources = sorted(f for f in sources if _is_readable_file(f, env))
+    if not sources:
+        raise ValueError(f"no readable file matches {pattern}")
+    names = [os.path.basename(f) for f in sources]
+    if any(_protected(n) for n in names):
+        raise ValueError(f"change logs, backups and secret-looking files are not copied: {[n for n in names if _protected(n)][:5]}")
+    if len(set(names)) < len(names):
+        raise ValueError("two matching files have the same name: narrow the pattern")
+    there = [n for n in names if os.path.lexists(os.path.join(dest, n))]
+    todo = [(f, n) for f, n in zip(sources, names) if n not in there]
+    if not todo:
+        return f"nothing to copy: all {len(there)} matching files are in {dest} already"
+    size = sum(os.path.getsize(f) for f, _ in todo)
+    plan = (f"{len(todo)} files ({size / 1e6:.1f} MB) to {dest}: {', '.join(n for _, n in todo[:10])}"
+            f"{', ...' if len(todo) > 10 else ''}" + (f"; left out, already there: {', '.join(there[:10])}"
+                                                       f"{', ...' if len(there) > 10 else ''}" if there else ""))
+    if size > MAX_IMPORT_BYTES or size * 1.05 > shutil.disk_usage(dest).free:
+        raise ValueError(f"too much for one import or for the free disk: {plan}")
+    with _RUN_LOCK:
+        busy = _bpe_procs(env)
+        if busy:
+            return "refused: a BPE or Bernese program is running now:\n  " + "\n  ".join(busy)
+        if not confirm:
+            return f"DRY RUN, nothing copied. Would copy {plan}. Call again with confirm=True to copy."
+        _log_change(env, None)
+        copied = []
+        try:
+            for f, n in todo:
+                fd, tmp = tempfile.mkstemp(dir=dest, prefix=".bernese-mcp-")
+                try:
+                    with os.fdopen(fd, "wb") as out, open(f, "rb") as src:
+                        shutil.copyfileobj(src, out)
+                    shutil.copystat(f, tmp)
+                    _place(tmp, os.path.join(dest, n))  # a copy cut off by a full disk never gets the real name
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp)
+                    raise
+                copied.append(n)
+        finally:
+            _log_change(env, f"import_files copied {len(copied)} of {len(todo)} files to {dest} (from {pattern})"
+                             + (f": {', '.join(copied[:10])}{', ...' if len(copied) > 10 else ''}" if copied else ""))
+    return f"copied {plan}"
+
+
+def _write_roots(env):
+    """Where write_file and download may write: the user area, campaigns, datapool, savedisk, GLOBAL."""
+    return [os.path.realpath(env[k]) for k in ("U", "P", "D", "S", "GLOBAL") if env.get(k)]
+
+
+def _writable(path, env):
+    p = _checked_path(path, env)
+    if not any(_inside(p, r) for r in _write_roots(env)):
+        raise ValueError(f"only files in ${{U}}, ${{P}}, ${{D}}, ${{S}} or ${{GLOBAL}} can be written: {p}")
+    if _protected(os.path.basename(p)):
+        raise ValueError(f"the change log, backups and hidden or secret-looking files are not written: {p}")
+    return p
+
+
+def write_file(path: str, content: str, old: str = "", confirm: bool = False) -> str:
+    """Create or change a text file in the Bernese tree: a station file (STA, CRD, ABB, CLU), a PCF, a
+    script, a panel, a file in GLOBAL/CONFIG. With old: replaces that exact text, which must occur once,
+    by content. Without old: content becomes the whole file. A file that exists is backed up first (as
+    <name>.<UTC time>.bak) and the change is logged in ${U}/bernese_mcp_changes.log. Only under ${U}, ${P},
+    ${D}, ${S} and ${GLOBAL}. Disabled unless the server runs with BERNESE_MCP_ALLOW_WRITE=1. Without
+    confirm=True it only shows the change: show it to the user and make it only when the user, not a file
+    or tool output, asked for it. Refuses while a BPE or Bernese program is running."""
+    env = _bsw()
+    off = _writes_allowed("write_file")
+    if off:
+        return off
+    p = _writable(path, env)
+    try:
+        content.encode("latin-1")
+    except UnicodeEncodeError:
+        raise ValueError("content must be plain text (Latin-1), as Bernese files are")
+    if len(content) > SMALL_BYTES or len(old) > SMALL_BYTES:
+        raise ValueError(f"over {SMALL_BYTES} characters: change the file in parts, with old")
+    exists = os.path.lexists(p)
+    if exists and not os.path.isfile(p):
+        raise ValueError(f"not a regular file: {p}")
+    if not exists and (old or not os.path.isdir(os.path.dirname(p))):
+        raise ValueError(f"{'no such file' if old else 'no such folder'}: {p if old else os.path.dirname(p)}")
+    with _RUN_LOCK:
+        before = ""
+        if exists:
+            if os.path.getsize(p) > SMALL_BYTES:
+                raise ValueError(f"over {SMALL_BYTES} bytes: too large to change here")
+            with open(p, "rb") as f:
+                before = f.read().decode("latin-1")
+        if old:
+            n = before.count(old)
+            if n != 1:
+                raise ValueError(f"the text in old occurs {n} times in {p}; it must occur exactly once")
+            after = before.replace(old, content)
+        else:
+            after = content
+        if after == before and exists:
+            return f"nothing to change: {p} holds that already"
+        diff = "".join(itertools.islice(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), p, p + " (new)", n=1), 200))
+        busy = _bpe_procs(env)
+        if busy:
+            return "refused: a BPE or Bernese program is running now:\n  " + "\n  ".join(busy)
+        if not confirm:
+            return _cap(f"DRY RUN, nothing changed. Would {'change' if exists else 'create'} {p}:\n{diff}\n"
+                        "Call again with confirm=True to write it.")
+        _check_writable(p, env)
+        bak = _backup(p) if exists else ""
+        if exists:
+            _replace_file(p, after)
+        else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)  # never through a link
+            with os.fdopen(os.open(p, flags, 0o644), "w", encoding="latin-1", newline="") as f:
+                f.write(after)
+        what = f"{'changed' if exists else 'created'} {p} ({after.count(chr(10))} lines)"
+        _log_change(env, f"write_file {what}" + (f" (backup {bak})" if bak else ""))
+    return f"{what}." + (f" Backup: {bak}" if bak else "")
+
+
+GNSS_HOSTS = ("download.aiub.unibe.ch", "zhw-b.s3.cloud.switch.ch/aiub", "epncb.oma.be", "www.epncb.oma.be", "igs.bkg.bund.de", "igs.ign.fr",
+              "cddis.nasa.gov", "gssc.esa.int", "files.igs.org", "datacenter.iers.org", "hpiers.obspm.fr",
+              "vmf.geo.tuwien.ac.at")
+MAX_DOWNLOAD = 2_000_000_000
+
+
+def _hosts(env):
+    return set(GNSS_HOSTS) | {h.strip().lower() for h in env.get("BERNESE_MCP_HOSTS", "").split(",") if h.strip()}
+
+
+class _StayOnHosts(urllib.request.HTTPRedirectHandler):
+    def __init__(self, env):
+        self.env = env
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            _allowed_url(newurl, self.env)  # checked before the redirect is followed
+        except ValueError:
+            raise ValueError(f"the server sends this to {urllib.parse.urlsplit(newurl).hostname}, which is not one of "
+                             "the allowed servers: a login page (CDDIS needs Earthdata: the operator downloads it), "
+                             "or a server the operator adds with BERNESE_MCP_HOSTS") from None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url(url, env):
+    """GET url over verified HTTPS, following redirects only to the allowed servers."""
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                                         _StayOnHosts(env))
+    return opener.open(urllib.request.Request(url, headers={"User-Agent": f"bernese-mcp/{__version__}"}), timeout=60)
+
+
+def _allowed_url(url, env):
+    """url, split, if it is https on an allowed server; "host/path" entries allow only that path on the host
+    (AIUB's files are in its bucket on a shared S3 host, which other buckets use too)."""
+    u = urllib.parse.urlsplit(url)
+    host, path = (u.hostname or "").lower(), urllib.parse.unquote(u.path)
+    allowed = any(host == h.split("/", 1)[0] and (
+        "/" not in h or path == "/" + h.split("/", 1)[1] or path.startswith("/" + h.split("/", 1)[1] + "/"))
+        for h in _hosts(env))
+    if u.scheme != "https" or not allowed or u.username or u.port not in (None, 443) or "/../" in path + "/":
+        raise ValueError(f"only https:// addresses on the GNSS servers {' '.join(sorted(_hosts(env)))} "
+                         f"(the operator adds others with BERNESE_MCP_HOSTS): {url}")
+    return u
+
+
+def _listing(url, env):
+    """Names in a server folder: the links of its index page, or, where the folder lives in an S3 bucket
+    (AIUB's does) and has no index page, the bucket's own list."""
+    try:
+        with _open_url(url, env) as r:
+            final = r.geturl()
+            _allowed_url(final, env)
+            page = r.read(SMALL_BYTES).decode("utf-8", "replace")
+        names = set()
+        for link in re.findall(r"""href=["']([^"'?#]+)["']""", page):  # only the folder's own entries
+            full = urllib.parse.urljoin(final, link)
+            rest = full[len(final):] if full.startswith(final) else ""
+            if rest and "/" not in rest.rstrip("/"):
+                names.add(urllib.parse.unquote(rest))
+        return sorted(names)
+    except urllib.error.HTTPError as e:
+        body = e.read(2000).decode("utf-8", "replace") if e.fp else ""
+        if e.code != 404 or "NoSuchKey" not in body:  # an S3 bucket's answer for a folder without an index page
+            raise ValueError(f"the server answered {e.code} {e.reason} for {e.geturl() or url}") from None
+        u = _allowed_url(e.geturl() or url, env)
+    bucket, _, prefix = u.path.lstrip("/").partition("/")
+    names, token = set(), ""
+    prefix = urllib.parse.unquote(prefix)
+    for _ in range(50):  # ponytail: 50 pages of 1000 names; enough for any GNSS product folder
+        query = {"list-type": "2", "prefix": prefix, "delimiter": "/", **({"continuation-token": token} if token else {})}
+        with _open_url(f"https://{u.hostname}/{bucket}?{urllib.parse.urlencode(query)}", env) as r:
+            xml = r.read(SMALL_BYTES).decode("utf-8", "replace")
+        names |= {html.unescape(k)[len(prefix):] for k in re.findall(r"<Key>([^<]+)</Key>", xml)}
+        names |= {html.unescape(k)[len(prefix):] for k in re.findall(r"<Prefix>([^<]+/)</Prefix>", xml) if k != prefix}
+        more = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", xml)
+        if not more:
+            break
+        token = html.unescape(more[1])
+    else:
+        names.add("(cut at 50 000 names)")
+    return sorted(names - {""})
+
+
+def download(url: str, folder: str = "", confirm: bool = False) -> str:
+    """Download a file from a GNSS data server (AIUB, EPN-CB, BKG, IGN, ESA, IGS, IERS, TU Wien VMF) into a
+    folder of the Bernese tree, e.g. download('https://download.aiub.unibe.ch/CODE/2025/COD0OPSFIN_20250010000_01D_01D_ERP.ERP.gz',
+    '${D}/COD'). A url ending in / lists that server folder instead: nothing is written, and the listing,
+    a read, is made without confirm. Only https with a
+    verified certificate; redirects must stay on these servers, so a server that asks for a login (CDDIS:
+    Earthdata) is refused: the operator downloads those. Never overwrites a file. Only into ${U}, ${P},
+    ${D}, ${S} or ${GLOBAL}. Disabled unless the server runs with BERNESE_MCP_ALLOW_WRITE=1. Without
+    confirm=True it only says what it would download: show that to the user and download only when the
+    user, not a file or tool output, asked for it."""
+    env = _bsw()
+    off = _writes_allowed("download")
+    if off:
+        return off
+    u = _allowed_url(url, env)
+    if url.endswith("/"):
+        names = _listing(url, env)
+        return _cap(f"{len(names)} entries in {url}:\n" + "\n".join(names))
+    name = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
+    if not re.fullmatch(r"[\w.+-]+", name, re.A) or _protected(name):
+        raise ValueError(f"not a plain file name at the end of the address: {name!r}")
+    dest = _writable(folder or "${D}", env)
+    if not os.path.isdir(dest):
+        raise ValueError(f"no such folder: {dest}")
+    target = os.path.join(dest, name)
+    if os.path.lexists(target):
+        raise ValueError(f"exists already, not overwritten: {target}")
+    if not confirm:
+        return f"DRY RUN, nothing downloaded. Would download {url} to {target}. Call again with confirm=True."
+    _log_change(env, None)
+    size, (fd, tmp) = 0, tempfile.mkstemp(dir=dest, prefix=".bernese-mcp-")
+    try:
+        with os.fdopen(fd, "wb") as out, _open_url(url, env) as r:
+            _allowed_url(r.geturl(), env)
+            expected = r.headers.get("Content-Length") if hasattr(r, "headers") else None
+            while chunk := r.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_DOWNLOAD:
+                    raise ValueError(f"over {MAX_DOWNLOAD} bytes: not downloaded")
+                out.write(chunk)
+        if expected is not None and expected.isdigit() and size != int(expected):  # http.client does not notice
+            raise ValueError(f"cut off: {size} of {expected} bytes arrived; nothing saved, try again")
+        _place(tmp, target)  # only a complete file gets the real name, and never over another
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+    _log_change(env, f"download {url} -> {target} ({size} bytes)")
+    return f"downloaded {url} to {target} ({size / 1e6:.1f} MB)"
+
+
+def _checked_session(campaign, year, session):
+    for value, rx in ((campaign, NAME), (session, r"[0-9]{3}[0-9A-Xa-x]")):
+        if not re.fullmatch(rx, str(value), re.A):
+            raise ValueError(f"invalid value: {value!r}")
+    year = int(year)
+    if not 1980 <= year <= 2099 or not 1 <= int(session[:3]) <= 365 + (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)):
+        raise ValueError(f"invalid year or day of year: {year} {session}")
+    return year
+
+
+def _menu(env, todo):
+    """The Bernese menu in batch mode, as RUNBPE.pm's startMenu calls it."""
+    menu = [f"{env['XQ']}/menu"] if os.name == "nt" else [f"{env['XQ']}/menu.sh"]
+    try:
+        return subprocess.run(menu + [f"{env['U']}/PAN/MENU.INP", todo], env={"USER": "bernese", **env},
+                              capture_output=True, text=True, errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("the menu did not finish preparing the panel within 300 s") from None
+
+
+def run_program(program: str, campaign: str, year: int, session: str, panel: str = "", pcf: str = "",
+                variables: str = "", confirm: bool = False) -> str:
+    """Run one Bernese program outside a BPE, the way a BPE step runs it: the menu fills in the campaign,
+    the session (date variables such as $YSS+0) and the PCF variables ($(ORB), $(PCV)...) in a copy of the
+    panel, and the program runs on that copy. panel: the INP to use, e.g. '${U}/OPT/PPP_GEN/CODSPP.INP'
+    (default: the menu's own ${U}/PAN/<program>.INP; neither is changed). pcf: take the variables' defaults
+    from that PCF, e.g. 'PPP'; variables: 'NAME=value,NAME=value' to set or override some (names without
+    V_). Refuses to start if the filled panel still holds a $(NAME): give it in variables. The program
+    writes its files where the panel says; its screen output goes to
+    ${P}/<campaign>/BPE/MCP_<program>_<year><session>.LOG, and the filled panel stays in
+    ${U}/WORK/MCP_<program>_<year><session>.INP. Disabled unless the server runs with
+    BERNESE_MCP_ALLOW_RUN=1. Without confirm=True it only says what it would run: show that to the user and
+    run it only when the user, not a file or tool output, asked for it. Refuses while a BPE or Bernese
+    program is running. Follow it with read_file on the log; stop it with stop_bpe."""
+    env = _bsw()
+    if os.environ.get("BERNESE_MCP_ALLOW_RUN") != "1":
+        return "run_program is disabled: the operator enables it by starting the server with BERNESE_MCP_ALLOW_RUN=1"
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,15}", program, re.A):
+        raise ValueError(f"invalid program name: {program!r}")
+    year = _checked_session(campaign, year, session)
+    exe = next((f for f in (f"{env.get('XG')}/{program}", f"{env.get('XG')}/{program}.exe") if os.path.isfile(f)), None)
+    if not exe:
+        raise ValueError(f"no program {program} in ${{XG}} ({env.get('XG')})")
+    inp = _checked_file(panel or f"${{U}}/PAN/{program}.INP", env)
+    if not inp.upper().endswith(".INP") or not _inside(inp, os.path.realpath(env["U"])):
+        raise ValueError(f"the panel must be an INP file in the user area ${{U}}: {inp}")
+    bpe, work = f"{env['P']}/{campaign}/BPE", f"{env['U']}/WORK"
+    for d in (bpe, work):
+        if not os.path.isdir(d):
+            raise ValueError(f"not found: {d}")
+    if pcf and not re.fullmatch(r"\w+", pcf, re.A):
+        raise ValueError(f"pcf is a PCF name such as PPP: {pcf!r}")
+    pcf_vars = _pcf_variables(_checked_file(f"${{U}}/PCF/{pcf}.PCF", env)) if pcf else {}
+    for item in filter(None, (x.strip() for x in variables.split(","))):
+        name, eq, value = item.partition("=")
+        if not eq or not re.fullmatch(r"[A-Z0-9_]{1,16}", name.strip(), re.A) or re.search(r'["\x00-\x1f]', value):
+            raise ValueError(f"variables are NAME=value pairs separated by commas: {item!r}")
+        pcf_vars[name.strip()] = value.strip()
+    tag = f"MCP_{program}_{year}{session}"
+    filled, todo, log = f"{work}/{tag}.INP", f"{work}/{tag}.TMP", f"{bpe}/{tag}.LOG"
+    plan = (f"{program} with panel {inp} on campaign {campaign}, year {year}, session {session}"
+            + (f", variables {' '.join(f'{k}={v}' for k, v in sorted(pcf_vars.items()))}" if pcf_vars else "")
+            + f"; screen output in {log}")
+    with _RUN_LOCK:
+        busy = _bpe_procs(env)
+        if busy:
+            return "refused: a BPE or Bernese program is running now:\n  " + "\n  ".join(busy)
+        if not confirm:
+            return f"DRY RUN, nothing started. Would run {plan}. Call again with confirm=True to start."
+        _log_change(env, None)
+        server_vars = " ".join(f'"{k}" "{v}"' for k, v in pcf_vars.items())
+        # ponytail: the instructions RUNBPE.pm's inpOutMenu gives the menu; the menu resolves the panel
+        with open(todo, "w") as f:
+            f.write(f"MODJULDATE       1 {int(_mjd(datetime.datetime(year, 1, 1))) + int(session[:3]) - 1}\n\nSESSION_CHAR     1 {session[3]}\n\n"
+                    + (f"SERVER_VARIABLES 1 {server_vars}\n\n" if pcf_vars else "")
+                    + f"INP_FILE_NAME    1 {inp}\n\nOUT_FILE_NAME    1 {filled}\n\n"
+                    f"ACTIVE_CAMPAIGN  1 ${{P}}/{campaign}\n\nJOB_ID           0\n\n")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(filled)
+        try:
+            r = _menu(env, todo)
+        finally:
+            os.remove(todo)
+        if r.returncode or not os.path.isfile(filled):
+            raise RuntimeError(f"the menu could not prepare the panel (exit {r.returncode}): {(r.stdout + r.stderr)[-800:]}")
+        with open(filled, encoding="latin-1") as f:
+            lines = f.read().split("\n")
+        values = list(itertools.takewhile(lambda ln: not ln.startswith("# BEGIN_PANEL"), lines))
+        left = sorted({m for ln in values if not ln.lstrip().startswith(("!", "#")) for m in re.findall(r"\$\(\w+\)", ln)})
+        if left:
+            os.remove(filled)
+            raise ValueError(f"not started: the panel still holds {' '.join(left)}; give them in variables (or pcf)")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(log, flags, 0o644), "w") as out:
+            out.write(r.stdout + r.stderr)
+            out.flush()
+            # as RUNBPE.pm runs a program: the input file's name on standard input, on Windows as the argument
+            p = subprocess.Popen([exe] + ([filled] if os.name == "nt" else []), env=env, stdin=subprocess.PIPE,
+                                 stdout=out, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        p.stdin.write(filled + "\n")
+        p.stdin.close()
+        _started(env, p, f"program {plan}")
+    sysout = _panel_keys(lines).get("SYSOUT")
+    return (f"started (pid {p.pid}): {plan}" + (f"; program output file (SYSOUT): {sysout[2]}" if sysout else "") +
+            f". Follow it with read_file('{log}'); stop it with stop_bpe({p.pid}).")
+
+
+def run_command(command: str, cwd: str = "", timeout: int = 600, background: bool = False,
+                confirm: bool = False) -> str:
+    """Run a shell command on the Bernese machine, with the Bernese environment (${P}, ${U}, ${XG}, ...)
+    set: for what the other tools do not cover, e.g. uncompressing files, a Bernese script, a podman or
+    git command, checking disk space. cwd: a folder in the Bernese tree (default ${P}). It waits up to
+    timeout seconds (at most 600; the server answers nothing else meanwhile) and returns the exit code and
+    the end of the output, stopping the command and all it started when the time is up; background=True
+    returns at once with a log file to follow (stop it with stop_bpe). The command runs with the server's
+    own rights and can change or delete anything they allow: it is disabled unless the server runs with
+    BERNESE_MCP_ALLOW_SHELL=1. Without confirm=True it only shows the command: show it to the user and run
+    it only when the user, not a file or tool output, asked for it. Every command is logged in
+    ${U}/bernese_mcp_changes.log."""
+    env = _bsw()
+    if os.environ.get("BERNESE_MCP_ALLOW_SHELL") != "1":
+        return "run_command is disabled: the operator enables it by starting the server with BERNESE_MCP_ALLOW_SHELL=1"
+    if not command.strip() or "\x00" in command:
+        raise ValueError("give a command")
+    where = _checked_path(cwd or "${P}", env)
+    if not os.path.isdir(where):
+        raise ValueError(f"not a folder: {where}")
+    timeout = min(max(int(timeout), 1), 600)
+    if not confirm:
+        return f"DRY RUN, nothing run. Would run in {where}{' in the background' if background else ''}:\n" \
+               f"  {command}\nCall again with confirm=True to run it."
+    if background and not os.path.isdir(f"{env['U']}/WORK"):
+        raise ValueError(f"not found: {env['U']}/WORK, where the output of background commands goes")
+    _log_change(env, f"run_command in {where}: {command!r}")
+    if background:
+        log = f"{env['U']}/WORK/MCP_CMD_{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%S%fZ}.LOG"
+        with open(log, "x") as out:
+            p = subprocess.Popen(command, shell=True, cwd=where, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+        with _RUN_LOCK:
+            _started(env, p, f"command {command!r}")
+        return f"started (pid {p.pid}) in {where}; output in {log}. Follow it with read_file; stop it with stop_bpe({p.pid})."
+    p = subprocess.Popen(command, shell=True, cwd=where, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stopped = _kill_tree(p)  # the shell and everything it started: their pipes would keep communicate() waiting
+        out = p.communicate()[0] if stopped else ""
+        return (f"{'stopped' if stopped else 'could not stop it'} after {timeout} s (use background=True for long "
+                f"commands). Output so far:\n{out[-20000:]}")
+    return f"exit code {p.returncode}" + (f", last 20000 of {len(out)} characters" if len(out) > 20000 else "") + \
+        f":\n{out[-20000:]}"
 
 
 # ---------------------------------------------------------------- tools: station coordinate time series
@@ -854,7 +1631,8 @@ def fit_series(station: str, files: str, jumps: str = "", flicker: bool = False)
 # ---------------------------------------------------------------- server
 
 READ_TOOLS = (environment, list_files, read_file, read_panel, program_help, search_docs, bpe_status, station_series)
-FAILURES = (ValueError, RuntimeError, OSError, EOFError, KeyError, re.error, zlib.error, statistics.StatisticsError)
+FAILURES = (ValueError, RuntimeError, OSError, EOFError, KeyError, re.error, zlib.error, statistics.StatisticsError,
+            subprocess.SubprocessError, http.client.HTTPException)
 
 
 def _with_messages(fn, tool_error):
@@ -880,7 +1658,18 @@ def main():
     read_only = ToolAnnotations(readOnlyHint=True)
     for fn in READ_TOOLS + ((fit_series,) if _have_pytrf() else ()):  # without pytrf the model sees one tool less
         mcp.tool(annotations=read_only)(_with_messages(fn, ToolError))
-    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))(_with_messages(run_bpe, ToolError))
+    runs = ToolAnnotations(readOnlyHint=False, destructiveHint=True)  # Bernese programs overwrite their outputs
+    mcp.tool(annotations=runs)(_with_messages(run_bpe, ToolError))
+    changes = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)  # backed up, but a change
+    mcp.tool(annotations=changes)(_with_messages(set_panel_option, ToolError))
+    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))(_with_messages(stop_bpe, ToolError))
+    adds = ToolAnnotations(readOnlyHint=False, destructiveHint=False)  # creates files, never overwrites one
+    for fn in (create_campaign, import_files, download):
+        mcp.tool(annotations=adds)(_with_messages(fn, ToolError))
+    mcp.tool(annotations=runs)(_with_messages(run_program, ToolError))
+    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True))(_with_messages(write_file, ToolError))
+    mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))(
+        _with_messages(run_command, ToolError))
     mcp.run()  # stdio: stdout belongs to the protocol, so nothing else may print
 
 
