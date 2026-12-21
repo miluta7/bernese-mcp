@@ -206,7 +206,8 @@ bernese-mcp is by Miluță Dulea-Flueraș ([miluta7](https://github.com/miluta7)
 Claude (Anthropic) in Claude Code.
 
 If you use bernese-mcp, please cite it through its Zenodo DOI, which covers all versions:
-[10.5281/zenodo.25475589](https://doi.org/10.5281/zenodo.25475589).
+[10.5281/zenodo.25475589](https://doi.org/10.5281/zenodo.25475589). This version, 0.3.0, has its own DOI:
+[10.5281/zenodo.25478144](https://doi.org/10.5281/zenodo.25478144).
 
 ```bibtex
 @software{bernese_mcp_2026,
