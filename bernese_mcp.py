@@ -16,7 +16,7 @@ Not affiliated with AIUB; contains no Bernese code. Needs a licensed Bernese ins
 import contextlib, datetime, fnmatch, functools, glob, gzip, html, importlib.util, itertools, math, os, re
 import shutil, statistics, subprocess, sys, tempfile, threading, zlib
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 CAP = 50_000                  # max characters one tool call returns
 MAX_LINE = 10_000             # longer lines are cut: a file without newlines must not fill the memory
 SCAN_BYTES = 500_000_000      # max characters one call reads (decompressed), e.g. against gzip bombs

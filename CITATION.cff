@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use bernese-mcp, please cite it as below."
+type: software
+title: "bernese-mcp: A Model Context Protocol server for the Bernese GNSS Software 5.4"
+authors:
+  - family-names: Dulea-Flueras
+    given-names: Miluta
+version: 0.2.1
+date-released: 2026-12-21
+license: MIT
+repository-code: "https://github.com/miluta7/bernese-mcp"
+keywords:
+  - mcp
+  - model-context-protocol
+  - bernese
+  - gnss
+  - geodesy
+abstract: >-
+  An MCP server that lets AI assistants read a Bernese GNSS Software 5.4 installation
+  (campaigns, option panels, program help, PCFs, BPE status, output files), build station
+  coordinate time series from daily SINEX or CRD files, fit trajectory and noise models with
+  IGN's pytrf, and, if the operator allows it, start a BPE.

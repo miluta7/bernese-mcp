@@ -172,7 +172,7 @@ If you use bernese-mcp, please cite it:
   title   = {bernese-mcp: A Model Context Protocol server for the Bernese GNSS Software 5.4},
   author  = {Dulea-Flueras, Miluta},
   year    = {2026},
-  version = {0.2.0},
+  version = {0.2.1},
   url     = {https://github.com/miluta7/bernese-mcp},
 }
 ```
